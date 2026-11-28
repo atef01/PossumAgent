@@ -1,0 +1,8 @@
+{
+  "name": "possum-agent",
+  "version": "0.2.0",
+  "description": "One shared folder of skills, docs and instructions for all AI coding agents",
+  "bin": { "possum-agent": "bin/cli.js" },
+  "files": ["bin", "templates"],
+  "license": "MIT"
+}
