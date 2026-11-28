@@ -1,8 +1,27 @@
 {
-  "name": "possum-agent",
+  "name": "possumagent",
   "version": "0.2.0",
-  "description": "One shared folder of skills, docs and instructions for all AI coding agents",
-  "bin": { "possum-agent": "bin/cli.js" },
-  "files": ["bin", "templates"],
-  "license": "MIT"
+  "description": "Shared skills, instructions, and knowledge for AI coding agents.",
+  "bin": { "possumagent": "bin/cli.js" },
+  "files": ["bin", "templates", "assets"],
+  "license": "MIT",
+  "keywords": [
+    "ai",
+    "agents",
+    "coding-agents",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini",
+    "copilot",
+    "skills"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/atef01/PossumAgent"
+  },
+  "homepage": "https://github.com/atef01/PossumAgent",
+  "engines": {
+    "node": ">=18"
+  }
 }
