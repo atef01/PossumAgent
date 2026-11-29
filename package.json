@@ -1,6 +1,6 @@
 {
   "name": "possumagent",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shared skills, instructions, and knowledge for AI coding agents.",
   "bin": { "possumagent": "bin/cli.js" },
   "scripts": {
