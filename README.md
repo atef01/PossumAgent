@@ -38,24 +38,55 @@ No agent-specific integrations beyond the ones above are built in; anything else
 
 Requires Node.js >=18.
 
+### Simplest: run without installing
+
+Use `npx` to run PossumAgent directly in any project without installing anything:
+
 ```bash
-npm install possumagent
+npx possumagent init
 ```
 
-This installs the `possumagent` CLI globally so you can run it from any project:
+### Global installation
+
+Install the `possumagent` CLI globally so you can run it from any project:
 
 ```bash
+npm install -g possumagent
 possumagent init
 ```
 
-> The CLI command is `possumagent`. Existing on-disk configuration files such as `.possum-agent.json` and the `.possum-agent-backup/` directory keep their names for backward compatibility.
+### Local installation
+
+Install PossumAgent as a project dependency:
+
+```bash
+npm install possumagent
+npx possumagent init
+```
+
+> The public package name is `possumagent`. Existing on-disk configuration files such as `.possum-agent.json` and the `.possum-agent-backup/` directory keep their names for backward compatibility and are not renamed.
 
 ## Quick start
 
 ```bash
 cd my-project
-npm install possumagent
+npx possumagent init
+```
+
+Or with a global install:
+
+```bash
+npm install -g possumagent
+cd my-project
 possumagent init
+```
+
+Or with a local install:
+
+```bash
+cd my-project
+npm install possumagent
+npx possumagent init
 ```
 
 `init` walks you through, in order:
