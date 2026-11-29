@@ -1,6 +1,6 @@
 {
   "name": "possumagent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Shared skills, instructions, and knowledge for AI coding agents.",
   "bin": { "possumagent": "bin/cli.js" },
   "scripts": {
@@ -18,6 +18,7 @@
     "codex",
     "gemini",
     "copilot",
+    "kilo",
     "skills"
   ],
   "repository": {
