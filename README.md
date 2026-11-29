@@ -36,7 +36,7 @@ No agent-specific integrations beyond the ones above are built in; anything else
 
 ## Installation
 
-Requires Node.js >=18.
+Requires Node.js >=20.
 
 ### Simplest: run without installing
 
@@ -158,6 +158,21 @@ Run `possumagent` with no arguments for help. Every command accepts `--dry-run` 
 | `possumagent uninstall [--restore]` | Remove links, keep shared files, optionally restore originals |
 | `possumagent list` | Show agents, settings, and packs |
 
+### Task ledger
+
+| Command | What it does |
+|---|---|
+| `possumagent task new "<goal>" [--steps="a;b;c"]` | Create and activate a task (max 8 steps) |
+| `possumagent task status` | Compact status of the active task |
+| `possumagent task next` | Mark next todo step as doing, print it |
+| `possumagent task done [--note="..."] [--agent=NAME]` | Finish current step, print next step |
+| `possumagent task report [--full]` | Human-readable report of the active task |
+| `possumagent task resume [--to=claude\|codex\|cursor\|gemini]` | Print a handoff prompt for another agent |
+| `possumagent task list / close / abandon` | List tasks, mark active as done/abandoned |
+| `possumagent task stats` | Token estimates for the active task |
+| `possumagent task setup` | Add AGENTS.md block and MCP server entry |
+| `possumagent mcp` | Start the MCP server on stdin/stdout |
+
 ### Init flags
 
 ```
@@ -222,6 +237,63 @@ The published npm package contains `bin/`, `templates/`, `assets/`, `package.jso
 - **`doctor` warnings:** `AGENTS.md` over 500 words, an index over about 2,000 tokens, a skill over 1,500 words, a skill description over 200 characters, a doc over 3,000 words.
 
 Writing habits that help: keep `AGENTS.md` to rules and pointers, write skills as short bullet steps, split big skills, put long reference text in `docs/`, and start a fresh agent session for each new task.
+
+## Task ledger and handoff
+
+PossumAgent includes a per-project task ledger that lets an agent save its work as small steps, mark each step done, and hand off to another agent mid-task. If an agent hits its usage limit, any other agent can read the ledger and continue exactly where it stopped.
+
+### Storage
+
+Tasks live in `.possum-agent-tasks/` (one project, not the shared hub). One JSON file per task, plus a `current` pointer file for the active task. Git snapshots (branch + up to 8 changed files) are taken on every state change. Secrets in goals, titles, and notes are redacted before saving.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `possumagent task new "<goal>" [--steps="a;b;c"]` | Create and activate a task (max 8 steps) |
+| `possumagent task status` | Compact status (goal, progress, current step, remaining) |
+| `possumagent task next` | Mark next todo step as doing, print it |
+| `possumagent task done [--note="..."] [--agent=NAME]` | Finish current step, save agent/time/note/git, print next step |
+| `possumagent task report [--full]` | Human-readable report with all steps and git snapshots |
+| `possumagent task resume [--to=claude\|codex\|cursor\|gemini]` | Print a ready-to-paste handoff prompt for another agent |
+| `possumagent task list / close / abandon` | List tasks, mark active as done or abandoned |
+| `possumagent task stats` | Token estimates for tool definitions, AGENTS.md block, replies, ledger |
+| `possumagent task setup` | Add AGENTS.md task block + MCP server entry to mcp.json |
+
+All commands accept `--dry-run`.
+
+### MCP server
+
+`possumagent mcp` starts a stdio JSON-RPC 2.0 server with four tools:
+
+- `task_plan(goal, steps)` — create and activate a task (max 8 steps, titles max 80 chars)
+- `task_next()` — return or start the current step ("Resumed from <agent>" if another agent stopped mid-step)
+- `task_done(note?)` — finish current step, return next step in the same reply (notes max 200 chars)
+- `task_status()` — compact status (goal, done count, last 2 notes, current step, remaining titles max 5, changed files max 8)
+
+The calling agent is identified from the MCP client's `clientInfo.name`. Tool descriptions are one line each; the total `tools/list` payload is under 1,500 characters.
+
+### Token rules
+
+1. Tool descriptions: one line each; `tools/list` payload under 1,500 characters.
+2. `task_done` returns the next step — one tool call per step.
+3. Replies are short plain text, never large JSON.
+4. Notes capped at 200 chars; steps capped at 8; titles capped at 80.
+5. `task status` and `task resume` output stay under ~250 words.
+6. Every MCP call adds to `usage.calls` and `usage.replyChars` in the task file.
+7. `possumagent task stats` prints estimated tokens (chars / 4).
+
+### Example: Codex-to-Claude handoff
+
+1. Codex runs `possumagent task new "implement checkout" --steps="cart;payment;receipt"` then `possumagent task next` and `possumagent task done --note "cart done"` twice.
+2. Claude reads `possumagent task status` or calls MCP `task_status`, then runs `possumagent task resume --to=claude` to get a prompt that continues from step 3.
+3. Claude checks the git diff before continuing the step marked "doing".
+
+### Setup
+
+`possumagent task setup` appends a 4-line task block to `AGENTS.md` between `<!-- possumagent:tasks:start -->` and `<!-- possumagent:tasks:end -->` markers (idempotent, never duplicates). It also adds a `possumagent` MCP server entry to `.agents/mcp.json` (command: `npx`, args: `["-y", "possumagent", "mcp"]`), which the existing sync links to `.mcp.json` (Claude Code) and `.cursor/mcp.json` (Cursor).
+
+For agents without MCP integration, run `possumagent task done --note "..."` after each step.
 
 ## Contributing
 

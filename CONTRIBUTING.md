@@ -4,7 +4,7 @@ Thank you for contributing! PossumAgent is a shared home for AI agent skills, in
 
 ## Prerequisites
 
-- Node.js >=18
+- Node.js >=20
 - npm (bundled with Node.js)
 
 ## Setup
@@ -29,10 +29,12 @@ npm test
 | Path | Purpose |
 |------|---------|
 | `bin/cli.js` | Single-file CLI entry point (the `possumagent` command) |
+| `bin/tasks.js` | Task ledger module (new, done, status, report, resume, stats, setup) |
+| `bin/mcp.js` | MCP server over stdio (JSON-RPC 2.0, four tools) |
 | `templates/packs/` | Starter content packs (api, data, example, webapp) |
 | `assets/` | Static assets (header image) |
 | `test/helpers/` | Reusable test infrastructure (env, spawn, filesystem) |
-| `test/regression/` | CLI regression tests |
+| `test/regression/` | CLI regression tests (includes tasks and MCP tests) |
 | `test/smoke.test.js` | Smoke tests for read-only commands |
 | `package.json` | Package metadata, bin entry, test scripts |
 | `README.md` | User documentation |
@@ -40,12 +42,18 @@ npm test
 ## Running Tests
 
 | Command | What it runs |
-|---------|--------------|
-| `npm test` | Full test suite (all `test/**/*.test.js`) |
+|---|---|
+| `npm test` | Full test suite (all `test/*.test.js` and `test/regression/*.test.js`) |
 | `npm run test:regression` | Regression tests only (`test/regression/*.test.js`) |
 | `node --check bin/cli.js` | CLI syntax validation |
+| `node --check bin/tasks.js` | Task ledger module syntax validation |
+| `node --check bin/mcp.js` | MCP server module syntax validation |
 
 Tests use Node.js built-in `node:test` and spawn `bin/cli.js` as a real child process against temporary project directories. No external dependencies are required.
+
+### Task ledger and MCP testing
+
+The task ledger (`bin/tasks.js`) and MCP server (`bin/mcp.js`) are tested under `test/regression/`. Tests cover: task creation, step progression, status/report/resume, step/note caps, secret redaction, git-less folders, idempotent setup, MCP JSON-RPC protocol (initialize, tools/list, tools/call), the full plan/next/done/status flow, agent handoff ("Resumed from" line), and error handling (-32601, -32700). All tests must pass and `node --check` must succeed on every file in `bin/`.
 
 ## Contribution Workflow
 

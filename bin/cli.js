@@ -6,6 +6,7 @@ const path = require("path");
 const readline = require("readline");
 const cp = require("child_process");
 const crypto = require("crypto");
+const tasks = require("./tasks.js");
 
 // ---------- constants ----------
 const CONFIG = ".possum-agent.json";
@@ -27,6 +28,7 @@ const BUILTIN = {
   codex:   { dir: ".codex",  map: { skills: "skills", docs: "docs", prompts: "prompts" }, file: null, mcp: null },
   gemini:  { dir: ".gemini", map: { skills: "skills", docs: "docs", prompts: "commands" }, file: "GEMINI.md", mcp: null },
   copilot: { dir: ".github", map: {}, file: null, mcp: null, convert: "copilot" },
+  kilo:  { dir: ".kilo", map: { skills: "skills", rules: "rules", prompts: "commands" }, file: null, mcp: null },
 };
 const DEFAULT_AGENTS = ["claude", "cursor", "codex", "gemini"];
 
@@ -401,7 +403,7 @@ function updateGitignore(c, remove) {
   let t = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
   t = t.replace(new RegExp(`\\n?${esc(GI_START)}[\\s\\S]*?${esc(GI_END)}\\n?`), "\n");
   if (!remove) {
-    const lines = [BACKUP_DIR + "/"];
+    const lines = [BACKUP_DIR + "/", tasks.TASKS_DIR + "/"];
     if (c.mode === "external" || c.layers) { lines.push(CONFIG); [...managed].sort().forEach((p) => lines.push("/" + p)); }
     t = t.replace(/\n*$/, "\n") + `\n${GI_START}\n${lines.join("\n")}\n${GI_END}\n`;
   }
@@ -790,7 +792,6 @@ async function packCmd() {
   }
 }
 
-// ---------- skill validation ----------
 function validate(c) {
   let errors = 0, warns = 0;
   const err = (m) => { errors++; log(`  ERROR  ${m}`); };
@@ -1391,10 +1392,85 @@ async function watch() {
   log(`Watching ${dirs.map(display).join(", ")}. Press Ctrl+C to stop.`);
   await new Promise(() => {});
 }
+function taskCmd() {
+  const sub = pos[0] || "help";
+  const c = loadCfg();
+  if (sub === "new") {
+    if (!pos[1]) throw new Error('usage: possum-agent task new "<goal>" [--steps="a;b;c"]');
+    const t = tasks.newTask(root, pos[1], flags.steps, DRY);
+    if (!DRY) log(`Task ${t.id} active: ${t.goal} (${t.steps.length} step${t.steps.length === 1 ? "" : "s"})`);
+    else log(`[dry-run] would create task: ${pos[1]}`);
+  } else if (sub === "status") {
+    log(tasks.taskStatus(root));
+    if (!DRY) { const cur = tasks.getCurrent(root); if (cur.ok) tasks.incrementUsage(root, cur.task); }
+  } else if (sub === "next") {
+    const cur = tasks.getCurrent(root);
+    if (!cur.ok) {
+      if (cur.error === "corrupt-task" || cur.error === "corrupt-current") {
+        throw new Error(`task ledger is corrupted (${cur.error}). Fix or remove the corrupted file before continuing.`);
+      }
+      throw new Error("no active task");
+    }
+    const task = cur.task;
+    if (task.status !== "active") throw new Error("no active task");
+    const doing = task.steps.find(s => s.status === "doing");
+    if (doing) {
+      if (!DRY) tasks.incrementUsage(root, task);
+      log(`Resumed from ${doing.agent || "?"}. Check git diff first.\nStep ${doing.n}/${task.steps.length}: ${doing.title}`);
+    } else {
+      const step = tasks.nextStep(root, flags.agent, DRY);
+      if (!DRY) {
+        const cur2 = tasks.getCurrent(root);
+        if (cur2.ok) tasks.incrementUsage(root, cur2.task);
+        log(`Step ${step.n}: ${step.title} (agent: ${step.agent || "-"})`);
+      }
+    }
+  } else if (sub === "done") {
+    const next = tasks.doneStep(root, flags.note, flags.agent, DRY);
+    if (!DRY) { const cur = tasks.getCurrent(root); if (cur.ok) tasks.incrementUsage(root, cur.task);
+      if (!next) log("Task complete.");
+      else log(`Step done. Next: Step ${next.n}: ${next.title}`);
+    }
+  } else if (sub === "report") {
+    log(tasks.taskReport(root, !!flags.full));
+    if (!DRY) { const cur = tasks.getCurrent(root); if (cur.ok) tasks.incrementUsage(root, cur.task); }
+  } else if (sub === "resume") {
+    log(tasks.taskResume(root, flags.to));
+    if (!DRY) { const cur = tasks.getCurrent(root); if (cur.ok) tasks.incrementUsage(root, cur.task); }
+  } else if (sub === "list") {
+    log(tasks.taskList(root));
+  } else if (sub === "close") {
+    tasks.taskClose(root, DRY);
+    if (!DRY) log("Task closed (status: done).");
+  } else if (sub === "abandon") {
+    tasks.taskAbandon(root, DRY);
+    if (!DRY) log("Task abandoned.");
+  } else if (sub === "stats") {
+    log(tasks.taskStats(root));
+  } else if (sub === "setup") {
+    const r = tasks.taskSetup(root, DRY);
+    if (DRY) log("[dry-run] setup would write AGENTS.md task block and mcp.json entry");
+    else {
+      if (r.agentsMdChanged) log("Added task ledger block to AGENTS.md");
+      if (r.mcpChanged) log("Added possumagent MCP server entry to .agents/mcp.json");
+      if (!r.agentsMdChanged && !r.mcpChanged) log("Setup already applied (idempotent).");
+    }
+  } else {
+    throw new Error(`unknown task command: ${sub}. Use: new, status, next, done, report, resume, list, close, abandon, stats, setup`);
+  }
+}
+
+function mcpCmd() {
+  const { spawn } = require("child_process");
+  const mcpPath = path.resolve(__dirname, "mcp.js");
+  const args = [mcpPath];
+  if (flags.cwd) args.push("--cwd=" + flags.cwd);
+  const proc = spawn("node", args, { stdio: "inherit", cwd: root });
+  proc.on("exit", (code) => { process.exitCode = code || 0; });
+}
+
 function help() {
   log(`possum-agent: one shared folder for all AI agents
-
-Setup
   init [agents...]        ask: location, agents, link/copy, what to share, starter pack, layers
   sync [agents...]        re-link everything using the saved choices
   enable <agent...>       turn on agents      disable <agent...>   turn them off
@@ -1418,6 +1494,22 @@ Pack
   pack add <name>         install a starter pack into the current project
   pack remove <name>      remove an installed starter pack [--yes]
 
+Task ledger
+  task new "<goal>" [--steps="a;b;c"]    create and activate a task
+  task status                            compact status of the active task
+  task next                              mark next todo step as doing, print it
+  task done [--note="..."] [--agent=NAME]  finish current step, print next one
+  task report [--full]                   human-readable report of the active task
+  task resume [--to=claude|codex|cursor|gemini]  print a handoff prompt for another agent
+  task list                              list all tasks
+  task close                             mark active task as done
+  task abandon                           mark active task as abandoned
+  task stats                             token estimates for the active task
+  task setup                             add AGENTS.md block and MCP server entry
+
+MCP server
+  mcp                                    start the MCP server on stdin/stdout
+
 Init options (skip questions)
   --local | --external[=PATH]   --agents=claude,cursor   --link | --copy
   --share=skills,docs,prompts,rules,mcp   --pack=example|empty|webapp|api|data
@@ -1429,7 +1521,7 @@ Agents: ${Object.keys(BUILTIN).join(", ")}`);
 
 const COMMANDS = {
   init, sync, stats, index: indexCmd, enable, disable, "add-agent": addAgent, add, update, install, remove,
-  "new-skill": newSkill, "list-skills": listSkills, list, migrate, import: importCmd, doctor, publish, uninstall, watch, help, pack: packCmd, validate,
+  "new-skill": newSkill, "list-skills": listSkills, list, migrate, import: importCmd, doctor, publish, uninstall, watch, help, pack: packCmd, validate, task: taskCmd, mcp: mcpCmd,
 };
 (async () => {
   try { await (COMMANDS[cmd] || help)(); }

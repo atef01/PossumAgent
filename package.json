@@ -4,8 +4,8 @@
   "description": "Shared skills, instructions, and knowledge for AI coding agents.",
   "bin": { "possumagent": "bin/cli.js" },
   "scripts": {
-    "test": "node --test \"test/**/*.test.js\"",
-    "test:regression": "node --test \"test/regression/*.test.js\""
+    "test": "node --test test/smoke.test.js test/regression/*.test.js",
+    "test:regression": "node --test test/regression/*.test.js"
   },
   "files": ["bin", "templates", "assets"],
   "license": "MIT",
@@ -26,6 +26,6 @@
   },
   "homepage": "https://github.com/atef01/PossumAgent",
   "engines": {
-    "node": ">=18"
+    "node": ">=20.0.0"
   }
 }

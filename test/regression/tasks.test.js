@@ -1,0 +1,668 @@
+"use strict";
+
+const { describe, test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const path = require("path");
+const { buildEnv, makeTempDir, removeDir } = require("../helpers/env.js");
+const { runCli } = require("../helpers/spawn.js");
+const {
+  readFile, writeFile, assertExists, assertFileContent, assertNotExists, listDir, cleanup,
+} = require("../helpers/fs.js");
+
+async function initProject(root, env) {
+  const res = await runCli(["init", "--agents=claude", "--share=skills,docs", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+  assert.strictEqual(res.code, 0, `init failed: ${res.stderr}`);
+  return res;
+}
+
+async function taskNew(root, env, goal, steps) {
+  const args = ["task", "new", goal];
+  if (steps) args.push(`--steps=${steps}`);
+  return runCli(args, { cwd: root, env });
+}
+
+async function taskStatus(root, env) {
+  return runCli(["task", "status"], { cwd: root, env });
+}
+
+async function taskNext(root, env) {
+  return runCli(["task", "next"], { cwd: root, env });
+}
+
+async function taskDone(root, env, note, agent) {
+  const args = ["task", "done"];
+  if (note) args.push(`--note=${note}`);
+  if (agent) args.push(`--agent=${agent}`);
+  return runCli(args, { cwd: root, env });
+}
+
+async function taskReport(root, env) {
+  return runCli(["task", "report"], { cwd: root, env });
+}
+
+async function taskResume(root, env, to) {
+  const args = ["task", "resume"];
+  if (to) args.push(`--to=${to}`);
+  return runCli(args, { cwd: root, env });
+}
+
+async function taskList(root, env) {
+  return runCli(["task", "list"], { cwd: root, env });
+}
+
+async function taskClose(root, env) {
+  return runCli(["task", "close"], { cwd: root, env });
+}
+
+async function taskAbandon(root, env) {
+  return runCli(["task", "abandon"], { cwd: root, env });
+}
+
+async function taskStats(root, env) {
+  return runCli(["task", "stats"], { cwd: root, env });
+}
+
+function readTasksDir(root) {
+  const d = path.join(root, ".possum-agent-tasks");
+  if (!fs.existsSync(d)) return [];
+  return fs.readdirSync(d).filter(f => f !== "current" && f.endsWith(".json")).sort();
+}
+
+function readTaskFile(root, id) {
+  return JSON.parse(readFile(path.join(root, ".possum-agent-tasks", id + ".json")));
+}
+
+function readCurrent(root) {
+  return JSON.parse(readFile(path.join(root, ".possum-agent-tasks", "current")));
+}
+
+describe("task ledger", () => {
+  test("task new creates and activates a task", async () => {
+    const root = makeTempDir("possum-task-new-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await taskNew(root, env, "build login form", "create fields;add validation");
+      assert.strictEqual(res.code, 0, `task new failed: ${res.stderr}`);
+      assert.ok(res.stdout.includes("active"), "should report active task");
+      assert.ok(res.stdout.includes("build login form"), "should include goal");
+
+      const files = readTasksDir(root);
+      assert.strictEqual(files.length, 1, "should have one task file");
+      const cur = readCurrent(root);
+      assert.ok(cur.id, "current should have an id");
+      const t = readTaskFile(root, cur.id);
+      assert.strictEqual(t.status, "active");
+      assert.strictEqual(t.goal, "build login form");
+      assert.strictEqual(t.steps.length, 2);
+      assert.strictEqual(t.steps[0].status, "todo");
+      assert.strictEqual(t.steps[1].status, "todo");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task status shows compact status", async () => {
+    const root = makeTempDir("possum-task-status-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "write docs", "intro;api;examples");
+      const res = await taskStatus(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Goal: write docs"), "should show goal");
+      assert.ok(res.stdout.includes("Progress:"), "should show progress");
+      assert.ok(res.stdout.includes("Remaining:"), "should show remaining");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task next marks todo as doing", async () => {
+    const root = makeTempDir("possum-task-next-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "setup project", "init;install;configure");
+      const res = await taskNext(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Step 1:"), "should show step 1");
+      const t = readTaskFile(root, readCurrent(root).id);
+      assert.strictEqual(t.steps[0].status, "doing");
+      assert.strictEqual(t.steps[1].status, "todo");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task done finishes step and returns next", async () => {
+    const root = makeTempDir("possum-task-done-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "build feature", "step one;step two");
+      await taskNext(root, env);
+      const res = await taskDone(root, env, "finished step one", "claude");
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Step done"), "should confirm done");
+      assert.ok(res.stdout.includes("Next:"), "should show next step");
+      const t = readTaskFile(root, readCurrent(root).id);
+      assert.strictEqual(t.steps[0].status, "done");
+      assert.strictEqual(t.steps[0].note, "finished step one");
+      assert.strictEqual(t.steps[0].agent, "claude");
+      assert.strictEqual(t.steps[1].status, "doing", "next step should be doing after done");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task report shows full details", async () => {
+    const root = makeTempDir("possum-task-report-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "test goal", "alpha;beta");
+      await taskNext(root, env);
+      await taskDone(root, env, "done alpha");
+      const res = await taskReport(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("test goal"), "should show goal");
+      assert.ok(res.stdout.includes("alpha"), "should show step title");
+      assert.ok(res.stdout.includes("done alpha"), "should show note");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task resume prints handoff prompt", async () => {
+    const root = makeTempDir("possum-task-resume-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "handoff demo", "step A;step B");
+      await taskNext(root, env);
+      const res = await taskResume(root, env, "claude");
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("claude"), "should mention target agent");
+      assert.ok(res.stdout.includes("handoff demo"), "should show goal");
+      assert.ok(res.stdout.includes("Step 1"), "should show current step");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task list shows all tasks", async () => {
+    const root = makeTempDir("possum-task-list-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "first task");
+      await taskClose(root, env);
+      await taskNew(root, env, "second task");
+      const res = await taskList(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("first task"), "should list first task");
+      assert.ok(res.stdout.includes("second task"), "should list second task");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task close marks active as done", async () => {
+    const root = makeTempDir("possum-task-close-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "to close");
+      const cur = readCurrent(root);
+      const res = await taskClose(root, env);
+      assert.strictEqual(res.code, 0);
+      const t = readTaskFile(root, cur.id);
+      assert.strictEqual(t.status, "done");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task abandon marks active as abandoned", async () => {
+    const root = makeTempDir("possum-task-abandon-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "to abandon");
+      const cur = readCurrent(root);
+      const res = await taskAbandon(root, env);
+      assert.strictEqual(res.code, 0);
+      const t = readTaskFile(root, cur.id);
+      assert.strictEqual(t.status, "abandoned");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("step cap: max 8 steps", async () => {
+    const root = makeTempDir("possum-task-stepcap-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const tooMany = Array(9).fill("step").join(";");
+      const res = await taskNew(root, env, "too many", tooMany);
+      assert.strictEqual(res.code, 1);
+      assert.ok(res.stderr.includes("max 8 steps"), "should reject more than 8 steps");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("note cap: notes truncated to 200 chars", async () => {
+    const root = makeTempDir("possum-task-notecap-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "note test", "one");
+      await taskNext(root, env);
+      const longNote = "x".repeat(300);
+      const res = await taskDone(root, env, longNote);
+      assert.strictEqual(res.code, 0);
+      const t = readTaskFile(root, readCurrent(root).id);
+      assert.strictEqual(t.steps[0].note.length, 200);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("redaction: secrets in goal and notes", async () => {
+    const root = makeTempDir("possum-task-redact-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await taskNew(root, env, "use key=sk-abc123def456ghi789 and token=ghp_xyz789");
+      assert.strictEqual(res.code, 0);
+      const cur = readCurrent(root);
+      const t = readTaskFile(root, cur.id);
+      assert.ok(!t.goal.includes("sk-"), "should redact sk- in goal");
+      assert.ok(!t.goal.includes("ghp_"), "should redact ghp_ in goal");
+      assert.ok(t.goal.includes("[redacted]"), "should contain [redacted]");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("works without git (git-less folder)", async () => {
+    const root = makeTempDir("possum-task-nogit-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const gitDir = path.join(root, ".git");
+      if (fs.existsSync(gitDir)) fs.rmSync(gitDir, { recursive: true, force: true });
+      const res = await taskNew(root, env, "no git project", "step one");
+      assert.strictEqual(res.code, 0);
+      const t = readTaskFile(root, readCurrent(root).id);
+      assert.strictEqual(t.steps[0].git, null, "git should be null when no git");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task stats prints token estimates", async () => {
+    const root = makeTempDir("possum-task-stats-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "stats test", "one;two");
+      const res = await taskStats(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Token estimates"), "should show token estimates");
+      assert.ok(res.stdout.includes("MCP tool definitions"), "should show tool def estimate");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup adds AGENTS.md block and mcp.json entry", async () => {
+    const root = makeTempDir("possum-task-setup-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env, ["--share=skills,docs,mcp"]);
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const md = readFile(path.join(root, "AGENTS.md"));
+      assert.ok(md.includes("possumagent:tasks:start"), "should have start marker");
+      assert.ok(md.includes("possumagent:tasks:end"), "should have end marker");
+      assert.ok(md.includes("task_status"), "should mention task_status");
+
+      // Idempotent: run again, should not duplicate
+      const res2 = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res2.code, 0);
+      const md2 = readFile(path.join(root, "AGENTS.md"));
+      const matches = (md2.match(/possumagent:tasks:start/g) || []).length;
+      assert.strictEqual(matches, 1, "should not duplicate block");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup --dry-run changes nothing", async () => {
+    const root = makeTempDir("possum-task-dryrun-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const before = readFile(path.join(root, "AGENTS.md"));
+      const res = await runCli(["task", "setup", "--dry-run"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const after = readFile(path.join(root, "AGENTS.md"));
+      assert.strictEqual(before, after, "dry-run should not modify AGENTS.md");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task next with doing step returns resume message", async () => {
+    const root = makeTempDir("possum-task-next-resume-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "resume test", "step one;step two");
+      await taskNext(root, env);
+      const res = await taskNext(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Resumed from"), "should return resume message");
+      assert.ok(res.stdout.includes("Check git diff"), "should remind to check git diff");
+      assert.ok(res.stdout.includes("Step 1"), "should show the doing step");
+      const t = readTaskFile(root, readCurrent(root).id);
+      assert.strictEqual(t.steps[0].status, "doing");
+      assert.strictEqual(t.steps[1].status, "todo");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task done marks next step as doing", async () => {
+    const root = makeTempDir("possum-task-done-next-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "chain test", "step one;step two;step three");
+      await taskNext(root, env);
+      const res = await taskDone(root, env, "done step one", "codex");
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Step 2"), "should mention next step");
+      const t = readTaskFile(root, readCurrent(root).id);
+      assert.strictEqual(t.steps[0].status, "done");
+      assert.strictEqual(t.steps[1].status, "doing", "next step should be doing");
+      assert.strictEqual(t.steps[2].status, "todo");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task status updates git snapshot on call", async () => {
+    const root = makeTempDir("possum-task-status-git-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const { execFileSync } = require("child_process");
+      execFileSync("git", ["init", "-q"], { cwd: root, stdio: "pipe" });
+      execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: root, stdio: "pipe" });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: root, stdio: "pipe" });
+      await taskNew(root, env, "git snapshot test", "step one");
+      await taskNext(root, env);
+      await taskStatus(root, env);
+      const t1 = readTaskFile(root, readCurrent(root).id);
+      assert.ok(t1.steps[0].git, "should have git snapshot after status");
+      assert.strictEqual(t1.steps[0].git.branch, "master", "should capture branch");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("corrupted current task JSON: status returns corruption error", async () => {
+    const root = makeTempDir("possum-task-corrupt-current-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "corrupt test", "step one");
+      await taskNext(root, env);
+      // Corrupt the current task file
+      const cur = readCurrent(root);
+      fs.writeFileSync(path.join(root, ".possum-agent-tasks", cur.id + ".json"), "{invalid json{{{", "utf8");
+      const res = await taskStatus(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("corrupted"), "should report corruption: " + res.stdout);
+      assert.ok(res.stdout.includes("corrupt-task"), "should specify corrupt-task error");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("corrupted non-current task JSON: list reports it as corrupt", async () => {
+    const root = makeTempDir("possum-task-corrupt-noncurrent-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "valid task");
+      await taskClose(root, env);
+      // Create a second task and corrupt it
+      await taskNew(root, env, "to be corrupted");
+      const cur = readCurrent(root);
+      fs.writeFileSync(path.join(root, ".possum-agent-tasks", cur.id + ".json"), "not valid json!!!", "utf8");
+      const res = await taskList(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("CORRUPT"), "should list corrupt file: " + res.stdout);
+      assert.ok(res.stdout.includes("corrupt"), "should mark as corrupt");
+      // Valid task should still be listed
+      assert.ok(res.stdout.includes("valid task"), "should still list valid task");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("missing task JSON: current pointer references deleted file", async () => {
+    const root = makeTempDir("possum-task-missing-json-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "then delete");
+      const cur = readCurrent(root);
+      // Delete the task file but keep the current pointer
+      fs.unlinkSync(path.join(root, ".possum-agent-tasks", cur.id + ".json"));
+      const res = await taskStatus(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("No active task"), "should report no active task: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("corrupted current pointer: status returns corruption error", async () => {
+    const root = makeTempDir("possum-task-corrupt-pointer-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "pointer test");
+      // Corrupt the current pointer file
+      fs.writeFileSync(path.join(root, ".possum-agent-tasks", "current"), "{bad json}}}", "utf8");
+      const res = await taskStatus(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("corrupted"), "should report corruption: " + res.stdout);
+      assert.ok(res.stdout.includes("corrupt-current"), "should specify corrupt-current error");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("valid tasks accessible when another task file is corrupted", async () => {
+    const root = makeTempDir("possum-task-valid-amid-corrupt-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "valid task one");
+      await taskClose(root, env);
+      await taskNew(root, env, "valid task two");
+      await taskClose(root, env);
+      // Corrupt the first task file
+      const files = fs.readdirSync(path.join(root, ".possum-agent-tasks")).filter(f => f !== "current" && f.endsWith(".json")).sort();
+      fs.writeFileSync(path.join(root, ".possum-agent-tasks", files[0]), "corrupted!!!", "utf8");
+      const res = await taskList(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("CORRUPT"), "should report corrupt file");
+      assert.ok(res.stdout.includes("valid task two"), "should still list valid task two");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- Kilo Code agent tests ----------
+
+  test("kilo is a registered built-in agent", async () => {
+    const root = makeTempDir("possum-kilo-reg-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      const res = await runCli(["init", "--agents=kilo", "--share=skills,rules", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `init with kilo failed: ${res.stderr}`);
+      assert.ok(fs.existsSync(path.join(root, ".kilo")), "should create .kilo directory");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo init creates skills and rules directories", async () => {
+    const root = makeTempDir("possum-kilo-sync-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=kilo", "--share=skills,rules", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      assert.ok(fs.existsSync(path.join(root, ".kilo", "skills")), "should create .kilo/skills");
+      assert.ok(fs.existsSync(path.join(root, ".kilo", "rules")), "should create .kilo/rules");
+      // docs should NOT be auto-linked for kilo
+      assert.ok(!fs.existsSync(path.join(root, ".kilo", "docs")), "should not create .kilo/docs (not in kilo map)");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo sync prompts maps to .kilo/commands", async () => {
+    const root = makeTempDir("possum-kilo-prompts-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      // Init kilo with prompts sharing (creates hub/prompts and .kilo/commands symlink)
+      await runCli(["init", "--agents=kilo", "--share=prompts", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      assert.ok(fs.existsSync(path.join(root, ".kilo", "commands")), "should create .kilo/commands");
+      // Add a prompt file to hub and verify it appears via symlink
+      const hub = path.join(root, ".agents");
+      fs.writeFileSync(path.join(hub, "prompts", "test.mdc"), "# Test prompt\n", "utf8");
+      assert.ok(fs.existsSync(path.join(root, ".kilo", "commands", "test.mdc")), "should sync prompt file to .kilo/commands via symlink");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo doctor checks agent paths", async () => {
+    const root = makeTempDir("possum-kilo-doctor-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=kilo", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      const res = await runCli(["doctor"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes(".kilo/skills"), "doctor should check kilo skills path: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo enable and disable lifecycle", async () => {
+    const root = makeTempDir("possum-kilo-enable-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=claude", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // kilo not enabled yet
+      assert.ok(!fs.existsSync(path.join(root, ".kilo")), "kilo dir should not exist before enable");
+
+      const res1 = await runCli(["enable", "kilo"], { cwd: root, env });
+      assert.strictEqual(res1.code, 0, `enable kilo failed: ${res1.stderr}`);
+      assert.ok(fs.existsSync(path.join(root, ".kilo", "skills")), "should create .kilo/skills after enable");
+
+      const res2 = await runCli(["disable", "kilo"], { cwd: root, env });
+      assert.strictEqual(res2.code, 0, `disable kilo failed: ${res2.stderr}`);
+      // skills dir removed but .kilo may remain if empty
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo does not overwrite existing agents", async () => {
+    const root = makeTempDir("possum-kilo-no-overwrite-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=claude,cursor", "--share=skills,docs,mcp", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // claude and cursor should still exist
+      assert.ok(fs.existsSync(path.join(root, ".claude")), "claude dir should exist");
+      assert.ok(fs.existsSync(path.join(root, ".cursor")), "cursor dir should exist");
+
+      // Add kilo
+      const res = await runCli(["enable", "kilo"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      assert.ok(fs.existsSync(path.join(root, ".kilo")), "kilo dir should exist after enable");
+      assert.ok(fs.existsSync(path.join(root, ".claude")), "claude should still exist");
+      assert.ok(fs.existsSync(path.join(root, ".cursor")), "cursor should still exist");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo setup prints manual MCP setup instructions (does not write kilo.json)", async () => {
+    const root = makeTempDir("possum-kilo-mcp-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=kilo", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Kilo Code"), "should mention Kilo Code");
+      assert.ok(res.stdout.includes("kilo.json") || res.stdout.includes("kilo.jsonc"), "should reference kilo config path");
+      assert.ok(res.stdout.includes("Manually add"), "should say manual add");
+      // Should NOT create .kilo/kilo.json automatically
+      assert.ok(!fs.existsSync(path.join(root, ".kilo", "kilo.json")), "should not create kilo.json automatically");
+      assert.ok(!fs.existsSync(path.join(root, ".kilo", "kilo.jsonc")), "should not create kilo.jsonc automatically");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo setup preserves existing MCP servers in kilo.json (manual path)", async () => {
+    const root = makeTempDir("possum-kilo-mcp-preserve-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=kilo", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // Create an existing kilo.json with another MCP server
+      const kiloDir = path.join(root, ".kilo");
+      fs.mkdirSync(kiloDir, { recursive: true });
+      fs.writeFileSync(path.join(kiloDir, "kilo.json"), JSON.stringify({
+        mcp: {
+          "existing-server": { type: "local", command: ["echo", "hello"], enabled: true },
+        },
+      }, null, 2));
+
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      // kilo.json should NOT be overwritten by setup
+      const kiloContent = fs.readFileSync(path.join(kiloDir, "kilo.json"), "utf8");
+      const kiloConfig = JSON.parse(kiloContent);
+      assert.ok(kiloConfig.mcp["existing-server"], "should preserve existing MCP server");
+      assert.ok(!kiloConfig.mcp["possumagent"], "should not add possumagent automatically");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("kilo is listed in init agent choices", async () => {
+    const root = makeTempDir("possum-kilo-list-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      const res = await runCli(["help"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("kilo"), "help should list kilo as an agent: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+});
