@@ -98,7 +98,7 @@ async function yesNo(q, def) {
 const managed = new Set();
 const defaults = () => ({
   version: 2, mode: "local", hub: LOCAL_DIR, agents: [...DEFAULT_AGENTS], linkMode: "link",
-  share: ["skills", "docs"], layers: false, sources: [], custom: {}, managed: [],
+  share: ["skills", "docs"], layers: false, sources: [], custom: {}, managed: [], packs: {},
   backup: true, gitignore: true, index: true,
 });
 function loadCfg() {
@@ -607,6 +607,274 @@ function findAvailable(c) {
 }
 const splitName = (s) => (s.includes("/") ? s.split("/") : ["skills", s]);
 
+// ---------- pack management ----------
+function packDir(name) {
+  return path.join(PACKS, name);
+}
+
+function packAvailable() {
+  const out = [];
+  try {
+    for (const n of fs.readdirSync(PACKS)) {
+      const d = path.join(PACKS, n);
+      try { if (fs.lstatSync(d).isDirectory()) out.push(n); } catch { }
+    }
+  } catch { return out; }
+  return out.sort();
+}
+
+function packItemsInHub(c, name) {
+  const pdir = packDir(name);
+  const items = {};
+  const hub = hubPath(c);
+  for (const k of SHARE_DIRS) {
+    if (!c.share.includes(k)) continue;
+    const d = path.join(pdir, k);
+    if (!fs.existsSync(d)) continue;
+    for (const f of walkFiles(d)) {
+      const rel = path.relative(d, f).split(path.sep).join("/");
+      items[k + "/" + rel] = f;
+    }
+  }
+  return items;
+}
+
+function packList(c) {
+  const available = packAvailable();
+  const installed = c.packs || {};
+  log("Available packs:");
+  if (!available.length) log("  (none)");
+  for (const n of available) {
+    const pdir = path.join(PACKS, n);
+    const parts = [];
+    for (const k of SHARE_DIRS) {
+      const d = path.join(pdir, k);
+      if (!fs.existsSync(d)) continue;
+      const names = listDir(d);
+      if (names.length) parts.push(k + ": " + names.join(", "));
+    }
+    const mark = installed[n] ? " [installed]" : "";
+    log(`  ${n}${mark}${parts.length ? " — " + parts.join("; ") : ""}`);
+  }
+  log("");
+  log("Installed packs:");
+  const installedNames = Object.keys(installed).sort();
+  if (!installedNames.length) log("  (none)");
+  for (const n of installedNames) {
+    const info = installed[n];
+    const fileCount = info && info.files ? Object.keys(info.files).length : 0;
+    log(`  ${n} (${fileCount} file${fileCount === 1 ? "" : "s"})`);
+  }
+}
+
+function packAdd(c, name) {
+  const available = packAvailable();
+  if (!available.includes(name)) throw new Error(`unknown pack: ${name}. Options: ${available.join(", ")}`);
+  const installed = c.packs || {};
+  if (installed[name]) throw new Error(`pack "${name}" is already installed. Use 'possum-agent pack remove ${name}' first.`);
+
+  const policy = flags["on-conflict"] || "keep";
+  if (!["keep", "rename", "overwrite"].includes(policy)) throw new Error("--on-conflict must be keep, rename or overwrite");
+
+  const items = packItemsInHub(c, name);
+  const installedFiles = {};
+  let added = 0;
+
+  for (const [rel, srcPath] of Object.entries(items)) {
+    const dest = path.join(hubPath(c), rel);
+    let useDest = dest;
+    let skip = false;
+
+    if (fs.existsSync(dest)) {
+      if (policy === "keep") {
+        say(`  kept existing ${rel} (pack ${name})`);
+        skip = true;
+      } else if (policy === "rename") {
+        const parts = rel.split("/");
+        const base = parts.pop();
+        const ext = path.extname(base);
+        const nameOnly = base.slice(0, base.length - ext.length);
+        useDest = path.join(path.dirname(dest), `${nameOnly}-from-${name}${ext}`);
+      } else if (policy === "overwrite") {
+        if (c.backup) backup(dest);
+      }
+    }
+
+    if (skip) continue;
+
+    act(`add ${rel} from pack ${name}`, () => {
+      fs.mkdirSync(path.dirname(useDest), { recursive: true });
+      if (fs.existsSync(useDest) && useDest !== dest) fs.rmSync(useDest, { recursive: true, force: true });
+      fs.copyFileSync(srcPath, useDest);
+    });
+
+    const trackPath = useDest === dest ? rel : path.relative(hubPath(c), useDest).split(path.sep).join("/");
+    if (!DRY) installedFiles[trackPath] = hashPath(useDest);
+    added++;
+  }
+
+  c.packs = c.packs || {};
+  c.packs[name] = { files: installedFiles };
+  syncAll(c);
+  log(`Added pack "${name}" (${added} file${added === 1 ? "" : "s"}).`);
+}
+
+async function packRemove(c, name) {
+  const installed = c.packs || {};
+  if (!installed[name]) throw new Error(`pack "${name}" is not installed. Run 'possum-agent pack list' to see installed packs.`);
+
+  if (!flags.yes && !DRY && !(INTERACTIVE && (await yesNo(`Remove pack "${name}"?`, false)))) {
+    throw new Error("not removed (use --yes to confirm)");
+  }
+
+  const info = installed[name];
+  const files = info && info.files ? info.files : {};
+  let removed = 0;
+  let preserved = 0;
+  const dirsToCheck = new Set();
+
+  for (const [rel, expectedHash] of Object.entries(files)) {
+    const full = path.join(hubPath(c), rel);
+    const st = lstat(full);
+    if (!st) continue;
+
+    if (st.isSymbolicLink() || st.isFile()) {
+      if (hashPath(full) === expectedHash) {
+        act(`remove ${rel}`, () => {
+          fs.unlinkSync(full);
+        });
+        dirsToCheck.add(path.dirname(full));
+        removed++;
+      } else {
+        say(`  preserved modified ${rel}`);
+        preserved++;
+      }
+    }
+  }
+
+  const sortedDirs = [...dirsToCheck].sort((a, b) => b.length - a.length);
+  for (const d of sortedDirs) {
+    let cur = d;
+    while (cur && cur !== hubPath(c)) {
+      try {
+        const entries = fs.readdirSync(cur).filter((n) => !n.startsWith("."));
+        if (entries.length === 0) {
+          act(`remove empty ${path.relative(hubPath(c), cur) || "."}`, () => fs.rmdirSync(cur));
+          cur = path.dirname(cur);
+        } else {
+          break;
+        }
+      } catch { break; }
+    }
+  }
+
+  delete c.packs[name];
+  saveCfg(c);
+  syncAll(c);
+  log(`Removed pack "${name}" (${removed} file${removed === 1 ? "" : "s"} removed, ${preserved} preserved).`);
+}
+
+async function packCmd() {
+  const sub = pos[0] || "list";
+  const c = need();
+  if (sub === "list") {
+    packList(c);
+  } else if (sub === "add") {
+    if (!pos[1]) throw new Error("usage: possum-agent pack add <name>");
+    packAdd(c, pos[1]);
+  } else if (sub === "remove") {
+    if (!pos[1]) throw new Error("usage: possum-agent pack remove <name> [--yes]");
+    await packRemove(c, pos[1]);
+  } else {
+    throw new Error(`unknown pack command: ${sub}. Use: list, add <name>, remove <name>`);
+  }
+}
+
+// ---------- skill validation ----------
+function validate(c) {
+  let errors = 0, warns = 0;
+  const err = (m) => { errors++; log(`  ERROR  ${m}`); };
+  const warn = (m) => { warns++; log(`  WARN   ${m}`); };
+  const words = (t) => t.split(/\s+/).filter(Boolean).length;
+  const knownFields = new Set(["name", "description"]);
+
+  c = c || need();
+
+  const sources = layerSrcs(c, "skills");
+  for (const s of sources) {
+    if (!fs.existsSync(s)) continue;
+    const global = s.startsWith(GLOBAL) && c.layers && s !== path.join(hubPath(c), "skills");
+    const label = global ? "global skills" : "skills";
+    for (const n of listDir(s)) {
+      const f = path.join(s, n, "SKILL.md");
+      const full = label + "/" + n;
+
+      if (!fs.existsSync(f)) {
+        err(full + " has no SKILL.md");
+        continue;
+      }
+
+      let content;
+      try { content = fs.readFileSync(f, "utf8"); } catch {
+        err(full + "/SKILL.md is unreadable");
+        continue;
+      }
+
+      const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+      const hasFrontMatter = !!fm;
+      let meta = {};
+      let body = content;
+
+      if (hasFrontMatter) {
+        body = fm[2];
+        meta = {};
+        for (const l of fm[1].split(/\r?\n/)) {
+          const k = l.match(/^(\w[\w-]*):\s*(.*)$/);
+          if (k) meta[k[1]] = k[2].replace(/^["']|["']$/g, "");
+        }
+      } else if (content.trimStart().startsWith("---")) {
+        err(full + "/SKILL.md has malformed front matter delimiters");
+      }
+
+      if (!hasFrontMatter) {
+        warn(full + "/SKILL.md has no front matter (name and description are recommended)");
+      }
+
+      if (hasFrontMatter) {
+        if (!meta.name) err(full + "/SKILL.md: front matter exists but name is missing");
+        if (!meta.description) err(full + "/SKILL.md: front matter exists but description is missing");
+        if (meta.name && meta.name !== n) err(full + "/SKILL.md: header name \"" + meta.name + "\" differs from folder name \"" + n + "\"");
+
+        for (const key of Object.keys(meta)) {
+          if (!knownFields.has(key)) {
+            warn(full + "/SKILL.md: unknown metadata field \"" + key + "\"");
+          }
+        }
+      }
+
+      if (!body || body.trim().length === 0) {
+        warn(full + "/SKILL.md: empty body (no rules defined)");
+      }
+
+      if (words(body) > 1500) {
+        warn(full + "/SKILL.md: body is " + words(body) + " words (limit 1500)");
+      }
+
+      if (meta.description && meta.description.length > 200) {
+        warn(full + "/SKILL.md: description is " + meta.description.length + " characters (limit 200)");
+      }
+    }
+  }
+
+  if (errors) {
+    log("\n" + errors + " error(s).");
+    process.exitCode = 1;
+  } else {
+    log("\nNo errors.");
+  }
+  if (warns) log(warns + " warning(s).");
+}
+
 // ---------- commands ----------
 function agentsMdFor(c, imported) {
   return imported ? imported.trim() + "\n\n" + sharedSection(c) : "# Project instructions for all agents\n\n" + sharedSection(c);
@@ -691,6 +959,14 @@ async function init() {
   if (pack !== "empty") {
     const pdir = path.join(PACKS, pack);
     for (const s2 of listDir(pdir)) if (c.share.includes(s2)) act(`add ${pack} starter: ${s2}`, () => copyDir(path.join(pdir, s2), path.join(hub, s2), false));
+    const pkItems = packItemsInHub(c, pack);
+    const pkFiles = {};
+    for (const [rel, srcPath] of Object.entries(pkItems)) {
+      const dest = path.join(hubPath(c), rel);
+      if (fs.existsSync(dest)) pkFiles[rel] = hashPath(dest);
+    }
+    c.packs = c.packs || {};
+    c.packs[pack] = { files: pkFiles };
   }
   if (selected.length) summarizeImport(c, importExisting(c, selected, policy));
   syncAll(c);
@@ -878,10 +1154,11 @@ async function importCmd() {
 }
 function doctor() {
   const c = loadCfg();
-  let bad = 0, warns = 0;
+  let bad = 0, warns = 0, fixable = 0;
   const ok = (m) => log(`  ok   ${m}`);
   const fix = (m) => { bad++; log(`  FIX  ${m}`); };
-  const warn = (m) => { warns++; log(`  WARN ${m}`); };
+  const warn = (m) => { warns++; log(`  WARN   ${m}`); };
+  const fixableWarn = (m) => { fixable++; warns++; log(`  WARN   ${m}`); };
   if (!c) { log("  FIX  not set up here. Run: possum-agent init"); process.exitCode = 1; return; }
   const hub = hubPath(c);
   fs.existsSync(hub) ? ok(`shared folder ${display(hub)}`) : fix(`shared folder missing: ${display(hub)}`);
@@ -903,6 +1180,12 @@ function doctor() {
     const idxTok = Math.ceil((t.length - noIdx.length) / 4);
     if (words(noIdx) > 500) warn(`AGENTS.md is ${words(noIdx)} words (about ${Math.ceil(noIdx.length / 4)} tokens, loaded every session). Aim for under 500: keep rules here, move detail into skills or docs.`);
     if (idxTok > 2000) warn(`the skill/doc index is about ${idxTok} tokens, loaded every session. Shorten descriptions or share fewer skills per project.`);
+    // Index consistency: if indexing is enabled but the index block is missing
+    if (c.index !== false && !idxRe().test(t)) {
+      fixableWarn(`indexing is enabled but the index block is missing from AGENTS.md`);
+    }
+  } else if (c.index !== false) {
+    warn(`indexing is enabled but AGENTS.md is missing`);
   }
   for (const n of listDir(path.join(hub, "skills"))) {
     const f = path.join(hub, "skills", n, "SKILL.md");
@@ -924,6 +1207,15 @@ function doctor() {
       const st = lstat(p);
       if (!st) return fix(`${a}: ${rel(p)} is missing`);
       if (st.isSymbolicLink() && !fs.existsSync(p)) return fix(`${a}: ${rel(p)} is a broken link`);
+      if (st.isSymbolicLink()) {
+        const target = fs.readlinkSync(p);
+        const resolved = path.resolve(path.dirname(p), target);
+        const srcDir = path.join(root, spec.dir, spec.map && spec.map.skills ? spec.map.skills : "skills");
+        // For folder links, verify the link points into the shared folder
+        if (!resolved.startsWith(hub + path.sep) && resolved !== hub) {
+          fix(`${a}: ${rel(p)} points outside the shared folder`);
+        }
+      }
       if (!st.isSymbolicLink() && !managed.has(rel(p)) && !fs.existsSync(path.join(p, MARK))) return fix(`${a}: ${rel(p)} is a real file/folder not managed by possum-agent`);
       ok(`${a}: ${rel(p)}`);
     };
@@ -932,10 +1224,70 @@ function doctor() {
     if (spec.mcp && c.share.includes("mcp")) check(path.join(root, spec.mcp));
     if (spec.convert === "copilot") check(path.join(root, ".github", "copilot-instructions.md"));
   }
+  // Pack ownership integrity
+  const packs = c.packs || {};
+  const available = packAvailable();
+  for (const [name, info] of Object.entries(packs)) {
+    const files = info && info.files ? info.files : {};
+    if (!available.includes(name)) {
+      warn(`pack "${name}" is tracked but no longer available in templates/packs/`);
+    }
+    for (const [relPath, expectedHash] of Object.entries(files)) {
+      const full = path.join(hub, relPath);
+      const st = lstat(full);
+      if (!st) {
+        bad++;
+        log(`  ERROR  pack "${name}": tracked file ${relPath} is missing`);
+      } else if (st.isFile() || st.isSymbolicLink()) {
+        try {
+          const actualHash = hashPath(full);
+          if (actualHash !== expectedHash) {
+            warns++;
+            log(`  WARN   pack "${name}": tracked file ${relPath} was modified`);
+          }
+        } catch {
+          warns++;
+          log(`  WARN   pack "${name}": tracked file ${relPath} is unreadable`);
+        }
+      }
+    }
+  }
+  // Backup manifest integrity
+  const bdir = path.join(root, BACKUP_DIR);
+  if (fs.existsSync(bdir)) {
+    const stamps = fs.readdirSync(bdir).filter((n) => !n.startsWith("."));
+    for (const stamp of stamps) {
+      const mf = path.join(bdir, stamp, "manifest.json");
+      if (!fs.existsSync(mf)) {
+        const hasData = fs.readdirSync(path.join(bdir, stamp)).length > 0;
+        if (hasData) {
+          bad++;
+          log(`  ERROR  backup manifest missing in ${BACKUP_DIR}/${stamp}/`);
+        }
+        continue;
+      }
+      let manifest;
+      try {
+        manifest = JSON.parse(fs.readFileSync(mf, "utf8"));
+      } catch {
+        bad++;
+        log(`  ERROR  backup manifest in ${BACKUP_DIR}/${stamp}/ is not valid JSON`);
+        continue;
+      }
+      const items = manifest.items || [];
+      for (const item of items) {
+        const from = path.join(bdir, stamp, item);
+        if (!fs.existsSync(from)) {
+          warns++;
+          log(`  WARN   backup ${BACKUP_DIR}/${stamp}/${item} referenced in manifest but file is missing`);
+        }
+      }
+    }
+  }
   if (c.sources.length) { try { git(["--version"]); ok("git available"); } catch { fix("git is not installed (needed for remote sources)"); } }
   const head = bad ? "\n" + bad + " problem(s)." + (flags.fix ? " Fixing by re-syncing..." : " Run 'possum-agent doctor --fix' or 'possum-agent sync'.") : "\nNo problems.";
   log(head + (warns ? " " + warns + " warning(s) about token size (run 'possum-agent stats')." : ""));
-  if (bad && flags.fix) { syncAll(c); } else if (bad) process.exitCode = 1;
+  if ((bad || fixable) && flags.fix) { syncAll(c); } else if (bad) process.exitCode = 1;
 }
 function stats() {
   const c = need();
@@ -1058,7 +1410,13 @@ Setup
 Content
   new-skill <name> [--global]    list-skills [--available]
   install <skill|kind/name>      remove <skill|kind/name> [--yes]
+  validate                       validate skill files (SKILL.md front matter and body)
   add <github:user/repo|url|path>   update   publish [--remote=URL]
+
+Pack
+  pack list               list available and installed starter packs
+  pack add <name>         install a starter pack into the current project
+  pack remove <name>      remove an installed starter pack [--yes]
 
 Init options (skip questions)
   --local | --external[=PATH]   --agents=claude,cursor   --link | --copy
@@ -1071,7 +1429,7 @@ Agents: ${Object.keys(BUILTIN).join(", ")}`);
 
 const COMMANDS = {
   init, sync, stats, index: indexCmd, enable, disable, "add-agent": addAgent, add, update, install, remove,
-  "new-skill": newSkill, "list-skills": listSkills, list, migrate, import: importCmd, doctor, publish, uninstall, watch, help,
+  "new-skill": newSkill, "list-skills": listSkills, list, migrate, import: importCmd, doctor, publish, uninstall, watch, help, pack: packCmd, validate,
 };
 (async () => {
   try { await (COMMANDS[cmd] || help)(); }

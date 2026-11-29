@@ -3,6 +3,10 @@
   "version": "0.2.0",
   "description": "Shared skills, instructions, and knowledge for AI coding agents.",
   "bin": { "possumagent": "bin/cli.js" },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:regression": "node --test \"test/regression/*.test.js\""
+  },
   "files": ["bin", "templates", "assets"],
   "license": "MIT",
   "keywords": [
