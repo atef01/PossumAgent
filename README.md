@@ -9,9 +9,11 @@
 
 # PossumAgent
 
-PossumAgent is a shared home for the skills, instructions, documentation, and knowledge that AI coding agents (Claude Code, Cursor, Codex, Gemini, Copilot, and custom agents) use to work effectively in your projects.
+PossumAgent is a shared home for the skills, instructions, documentation, and knowledge that AI coding agents (Claude Code, Cursor, Codex, Gemini CLI, GitHub Copilot, Kilo Code, and custom agents) use to work effectively in your projects.
 
 Instead of each agent maintaining its own fragmented copy of rules and skills, PossumAgent keeps one shared folder — inside your project (`.agents/`) or in an external location — and links every agent to it. Edit files in one place; every agent reads from it.
+
+PossumAgent also includes a per-project task ledger and a built-in MCP server, so an agent can save its work as small steps, mark each step done, and hand off to another agent mid-task. If an agent hits its usage limit, any other agent can read the ledger and continue exactly where it stopped.
 
 ## What it does
 
@@ -19,16 +21,38 @@ Instead of each agent maintaining its own fragmented copy of rules and skills, P
 - Links (or copies) agent folders such as `.claude/skills`, `.cursor/skills`, `.cursor/rules`, `.gemini/skills` to the shared folder.
 - Generates agent-specific instructions (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, Cursor rules, Copilot instructions) from the shared content.
 - Lets you import your existing agent content, add starter packs, and install skills from public or private sources.
+- Provides a task ledger for step-by-step progress tracking and cross-agent handoff.
+- Runs a built-in MCP server (`possumagent mcp`) so agents can manage tasks through JSON-RPC 2.0.
+
+## Table of contents
+
+1. [Supported AI coding agents](#supported-ai-coding-agents)
+2. [Installation](#installation)
+3. [Quick start](#quick-start)
+4. [Importing your existing content](#importing-your-existing-content)
+5. [CLI reference](#cli-reference)
+6. [Available resources (starter packs)](#available-resources-starter-packs)
+7. [Project structure](#project-structure)
+8. [Safety](#safety)
+9. [Token saving](#token-saving)
+10. [Task ledger and handoff](#task-ledger-and-handoff)
+11. [MCP server](#mcp-server)
+12. [Configuration files and backup/restore](#configuration-files-and-backup-restore)
+13. [Testing and contributing](#testing-and-contributing)
+14. [License and links](#license-and-links)
 
 ## Supported AI coding agents
 
 Out of the box, PossumAgent supports:
 
-- **Claude Code** — `.claude/`, `CLAUDE.md`
-- **Cursor** — `.cursor/skills`, `.cursor/rules` (skills also generated as `skill-<name>.mdc`)
-- **Codex** — `.codex/`
-- **Gemini** — `.gemini/`, `GEMINI.md`
-- **Copilot** — `.github/copilot-instructions.md` (generated from shared `AGENTS.md` plus a skill index)
+| Agent | Folder | Instructions file |
+|-------|--------|-------------------|
+| **Claude Code** | `.claude/` | `CLAUDE.md` |
+| **Cursor** | `.cursor/skills`, `.cursor/rules` | Generated rules (`skill-<name>.mdc`) |
+| **Codex** | `.codex/` | None (skills read from folder) |
+| **Gemini CLI** | `.gemini/` | `GEMINI.md` |
+| **GitHub Copilot** | `.github/` | `.github/copilot-instructions.md` |
+| **Kilo Code** | `.kilo/` | None (reads `AGENTS.md` from project root) |
 
 Custom agents can be registered with `possumagent add-agent <name> --dir=...` (see the CLI reference below).
 
@@ -92,7 +116,7 @@ npx possumagent init
 `init` walks you through, in order:
 
 1. Where the shared folder lives (inside the project at `.agents/`, or an external folder).
-2. Which agents to set up (claude, cursor, codex, gemini, copilot).
+2. Which agents to set up (claude, cursor, codex, gemini, copilot, kilo, or custom).
 3. Link (symlink) or copy agent folders to the shared folder.
 4. What to share: skills, docs, prompts, rules, MCP config.
 5. Starter content: `example`, `empty`, `webapp`, `api`, `data`.
@@ -126,32 +150,38 @@ Run `possumagent` with no arguments for help. Every command accepts `--dry-run` 
 ### Setup
 
 | Command | What it does |
-|---|---|
+|---------|--------------|
 | `possumagent init [agents...]` | Guided setup (location, agents, link/copy, what to share, starter pack, layers) |
 | `possumagent sync [agents...]` | Re-link everything using saved choices |
 | `possumagent enable <agent...>` | Turn agents on |
 | `possumagent disable <agent...>` | Turn agents off |
-| `possumagent add-agent <name> --dir=.foo [--file=FOO.md] [--map=skills=skills,docs=docs]` | Register a custom agent |
+| `possumagent add-agent <name> --dir=.foo [--file=FOO.md] [--map=skills=skills,docs=docs] [--mcp=path]` | Register a custom agent |
 
 ### Content
 
 | Command | What it does |
-|---|---|
+|---------|--------------|
 | `possumagent migrate [--include-root]` | Copy existing skills/docs from agent folders (and your own `docs/`, `skills/`) into the shared folder |
-| `possumagent import <folder> [--as=skills\|docs\|prompts\|rules] [--move]` | Copy any folder or file you point at |
+| `possumagent import <folder> [--as=skills\|docs\|prompts\|rules] [--move] [--on-conflict=keep\|rename\|overwrite]` | Copy any folder or file you point at |
 | `possumagent new-skill <name> [--global]` | Create a skill from a template |
 | `possumagent list-skills [--available]` | Show skills and what can be installed |
 | `possumagent install <skill\|kind/name>` | Add a skill |
 | `possumagent remove <skill\|kind/name> [--yes]` | Delete a skill |
 | `possumagent add <github:user/repo \| url \| path>` | Pull skills/docs from a repo |
 | `possumagent update` | Refresh skills that came from sources |
-| `possumagent publish [--remote=URL]` | Commit and push the shared folder |
-| `possumagent watch` | Re-sync automatically on changes |
+
+### Pack management
+
+| Command | What it does |
+|---------|--------------|
+| `possumagent pack list` | List available and installed starter packs |
+| `possumagent pack add <name>` | Install a starter pack into the shared folder |
+| `possumagent pack remove <name> [--yes]` | Remove an installed starter pack |
 
 ### Maintenance
 
 | Command | What it does |
-|---|---|
+|---------|--------------|
 | `possumagent doctor [--fix]` | Find broken links, invalid skills, and oversized files |
 | `possumagent stats [--top=N]` | Estimate the token cost of `AGENTS.md`, skills, and docs |
 | `possumagent index on\|off` | Skill and doc index inside `AGENTS.md` (on by default) |
@@ -161,16 +191,16 @@ Run `possumagent` with no arguments for help. Every command accepts `--dry-run` 
 ### Task ledger
 
 | Command | What it does |
-|---|---|
+|---------|--------------|
 | `possumagent task new "<goal>" [--steps="a;b;c"]` | Create and activate a task (max 8 steps) |
 | `possumagent task status` | Compact status of the active task |
 | `possumagent task next` | Mark next todo step as doing, print it |
-| `possumagent task done [--note="..."] [--agent=NAME]` | Finish current step, print next step |
+| `possumagent task done [--note="..."] [--agent=NAME]` | Finish current step, save agent/time/note/git, print next step |
 | `possumagent task report [--full]` | Human-readable report of the active task |
 | `possumagent task resume [--to=claude\|codex\|cursor\|gemini]` | Print a handoff prompt for another agent |
 | `possumagent task list / close / abandon` | List tasks, mark active as done/abandoned |
 | `possumagent task stats` | Token estimates for the active task |
-| `possumagent task setup` | Add AGENTS.md block and MCP server entry |
+| `possumagent task setup` | Add AGENTS.md task block and MCP server entry |
 | `possumagent mcp` | Start the MCP server on stdin/stdout |
 
 ### Init flags
@@ -189,19 +219,21 @@ Run `possumagent` with no arguments for help. Every command accepts `--dry-run` 
 The package ships starter content under `templates/packs/`. Each pack contains `skills/` (folders with `SKILL.md`) and/or `docs/`:
 
 | Pack | Skills | Docs |
-|---|---|---|
+|------|--------|------|
 | `api` | `api-design`, `testing` | `api-guidelines.md` |
 | `data` | `data-analysis` | `data-notes.md` |
 | `example` | `example` | `README.md` |
 | `webapp` | `frontend`, `testing` | `conventions.md` |
 
-Choose a pack during `init` (`--pack=...`) or add one later. Each skill is a folder containing a `SKILL.md` with a YAML front-matter header (`name`, `description`) followed by the skill body — steps and rules an agent should follow when the task matches.
+Choose a pack during `init` (`--pack=...`) or add one later with `possumagent pack add <name>`. Each skill is a folder containing a `SKILL.md` with a YAML front-matter header (`name`, `description`) followed by the skill body — steps and rules an agent should follow when the task matches.
 
 ## Project structure
 
 ```
 possumagent/
 ├── bin/cli.js              # Node.js CLI entry point (the `possumagent` command)
+├── bin/tasks.js            # Task ledger module
+├── bin/mcp.js              # MCP server over stdio (JSON-RPC 2.0)
 ├── LICENSE                 # MIT License
 ├── README.md
 ├── assets/
@@ -228,6 +260,7 @@ The published npm package contains `bin/`, `templates/`, `assets/`, `package.jso
 
 - Existing files are moved to `.possum-agent-backup/<time>/`, never deleted. `possumagent uninstall --restore` puts them back.
 - `.gitignore` is updated automatically (backups always; links and config too for external or global setups).
+- `.possum-agent-tasks/` is added to `.gitignore` automatically.
 - Windows uses junctions (no admin). If links are blocked, PossumAgent copies instead; run `sync` after edits or use `watch`.
 
 ## Token saving
@@ -244,34 +277,33 @@ PossumAgent includes a per-project task ledger that lets an agent save its work 
 
 ### Storage
 
-Tasks live in `.possum-agent-tasks/` (one project, not the shared hub). One JSON file per task, plus a `current` pointer file for the active task. Git snapshots (branch + up to 8 changed files) are taken on every state change. Secrets in goals, titles, and notes are redacted before saving.
+Tasks live in `.possum-agent-tasks/` (one project, not the shared hub). One JSON file per task, plus a `current` pointer file for the active task. Git snapshots (branch + up to 8 changed files) are taken on every state change. Secrets in goals, titles, and notes are redacted before saving (patterns: `sk-...`, `ghp_...`, `AKIA...`, `xox?-...`, and `key/token/secret/password` assignments).
 
 ### Commands
 
 | Command | What it does |
-|---|---|
-| `possumagent task new "<goal>" [--steps="a;b;c"]` | Create and activate a task (max 8 steps) |
+|---------|--------------|
+| `possumagent task new "<goal>" [--steps="a;b;c"]` | Create and activate a task (max 8 steps, titles max 80 chars) |
 | `possumagent task status` | Compact status (goal, progress, current step, remaining) |
-| `possumagent task next` | Mark next todo step as doing, print it |
-| `possumagent task done [--note="..."] [--agent=NAME]` | Finish current step, save agent/time/note/git, print next step |
-| `possumagent task report [--full]` | Human-readable report with all steps and git snapshots |
+| `possumagent task next` | Mark next todo step as doing, print it. If a step is already "doing", returns it with "Resumed from <agent>. Check git diff first." |
+| `possumagent task done [--note="..."] [--agent=NAME]` | Finish current step, save agent/time/note/git snapshot, print next step (notes max 200 chars) |
+| `possumagent task report [--full]` | Human-readable report with all steps, agents, times, notes, and git snapshots |
 | `possumagent task resume [--to=claude\|codex\|cursor\|gemini]` | Print a ready-to-paste handoff prompt for another agent |
-| `possumagent task list / close / abandon` | List tasks, mark active as done or abandoned |
+| `possumagent task list / close / abandon` | List tasks, mark active as done/abandoned |
 | `possumagent task stats` | Token estimates for tool definitions, AGENTS.md block, replies, ledger |
-| `possumagent task setup` | Add AGENTS.md task block + MCP server entry to mcp.json |
+| `possumagent task setup` | Add AGENTS.md task block and MCP server entry to `.agents/mcp.json` |
 
 All commands accept `--dry-run`.
 
-### MCP server
+### Corruption handling
 
-`possumagent mcp` starts a stdio JSON-RPC 2.0 server with four tools:
+If a task JSON file or the `current` pointer becomes corrupted, PossumAgent detects it and reports a clear error instead of silently failing:
 
-- `task_plan(goal, steps)` — create and activate a task (max 8 steps, titles max 80 chars)
-- `task_next()` — return or start the current step ("Resumed from <agent>" if another agent stopped mid-step)
-- `task_done(note?)` — finish current step, return next step in the same reply (notes max 200 chars)
-- `task_status()` — compact status (goal, done count, last 2 notes, current step, remaining titles max 5, changed files max 8)
+- `task status`/`task report`/`task resume` return `Error: task ledger is corrupted (...). Fix or remove the corrupted file before continuing.`
+- `task next`/`task done` exit with code 1 and print the same error.
+- `task list` lists corrupt files as `[CORRUPT - corrupt]` while still showing valid tasks.
 
-The calling agent is identified from the MCP client's `clientInfo.name`. Tool descriptions are one line each; the total `tools/list` payload is under 1,500 characters.
+PossumAgent never silently deletes, overwrites, or automatically repairs corrupted files. Fix or remove the corrupted file manually, then continue.
 
 ### Token rules
 
@@ -295,12 +327,91 @@ The calling agent is identified from the MCP client's `clientInfo.name`. Tool de
 
 For agents without MCP integration, run `possumagent task done --note "..."` after each step.
 
-## Contributing
+## MCP server
 
-Contributions are welcome. PossumAgent is a Node.js CLI — `bin/cli.js` is the entry point, and agent paths live in the `BUILTIN` map at the top of that file.
+`possumagent mcp` starts a stdio JSON-RPC 2.0 server with four tools:
+
+| Tool | Description | Parameters |
+|------|-------------|------------|
+| `task_plan(goal, steps)` | Create and activate a task (max 8 steps, titles max 80 chars) | `goal` (string), `steps` (string[]) |
+| `task_next()` | Return or start the current step ("Resumed from <agent>" if another agent stopped mid-step) | none |
+| `task_done(note?)` | Finish current step, save agent/time/note/git snapshot, return next step (notes max 200 chars) | `note` (string, optional) |
+| `task_status()` | Compact status (goal, done count, last 2 notes, current step, remaining titles max 5, changed files max 8) | none |
+
+The calling agent is identified from the MCP client's `clientInfo.name`. Tool descriptions are one line each; the total `tools/list` payload is under 1,500 characters. Replies are short plain text, never large JSON. Every call increments `usage.calls` and `usage.replyChars` in the task file.
+
+### Agent-specific MCP configuration
+
+The project-level MCP entry added by `task setup` uses `command: "npx"`, `args: ["-y", "possumagent", "mcp"]`.
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.possumagent]
+command = "npx"
+args = ["-y", "possumagent", "mcp"]
+```
+
+**Gemini CLI** (`~/.gemini/settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "possumagent": { "command": "npx", "args": ["-y", "possumagent", "mcp"] }
+  }
+}
+```
+
+**Kilo Code** (`~/.config/kilo/kilo.jsonc` or `.kilo/kilo.jsonc`): Kilo Code uses an `mcp` key (not `mcpServers`), and its config is JSONC (JSON with comments). PossumAgent does not automatically edit Kilo's config. Add the entry manually:
+
+```jsonc
+{
+  "mcp": {
+    "possumagent": {
+      "type": "local",
+      "command": ["npx", "-y", "possumagent", "mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Do not overwrite existing settings or other MCP servers. `possumagent task setup` prints copy-paste snippets for Codex, Gemini CLI, and Kilo Code; it never modifies global agent configuration files automatically.
+
+## Configuration files and backup/restore
+
+| File | Purpose |
+|------|---------|
+| `.possum-agent.json` | PossumAgent configuration (location, agents, link mode, shared items, packs, sources) |
+| `.possum-agent-backup/<time>/` | Backups of files replaced during setup/sync |
+| `.possum-agent-tasks/` | Task ledger files (one JSON per task + `current` pointer) |
+| `.agents/` | Shared hub folder (default, project-local) |
+| `.agents/mcp.json` | MCP server definitions shared with Claude Code and Cursor |
+| `AGENTS.md` | Project instructions shared with all agents |
+
+- Backups are created automatically when existing files are replaced. `possumagent uninstall --restore` restores them.
+- `uninstall` removes agent links but keeps shared files; use `--restore` to also put originals back.
+- Task ledger files are in `.possum-agent-tasks/`, which is separate from the shared hub and belongs to one project.
+
+## Testing and contributing
+
+Contributions are welcome. PossumAgent is a Node.js CLI — `bin/cli.js` is the entry point, `bin/tasks.js` is the task ledger module, and `bin/mcp.js` is the MCP server.
+
+| Command | What it runs |
+|---------|--------------|
+| `npm test` | Full test suite (all `test/*.test.js` and `test/regression/*.test.js`) |
+| `npm run test:regression` | Regression tests only (`test/regression/*.test.js`) |
+| `node --check bin/cli.js` | CLI syntax validation |
+| `node --check bin/tasks.js` | Task ledger module syntax validation |
+| `node --check bin/mcp.js` | MCP server module syntax validation |
+
+Tests use Node.js built-in `node:test` and spawn `bin/cli.js` as a real child process against temporary project directories. No external dependencies are required.
 
 Before contributing, check that the behavior you're changing is reflected in the CLI implementation; do not document commands, flags, or capabilities that `bin/cli.js` does not actually provide.
 
-## License
+## License and links
 
 MIT License. See [LICENSE](LICENSE).
+
+- Repository: https://github.com/atef01/PossumAgent
+- npm package: https://www.npmjs.com/package/possumagent
