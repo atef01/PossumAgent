@@ -11,6 +11,44 @@ const MAX_STEPS = 8;
 const MAX_TITLE = 80;
 const MAX_NOTE = 200;
 
+// ---------- shared MCP tool definitions (single source of truth) ----------
+const tools = [
+  {
+    name: "task_plan",
+    description: "Create and activate a task. Reject more than 8 steps (error says: group steps) and titles over 80 chars.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string" },
+        steps: { type: "array", items: { type: "string" } },
+      },
+      required: ["goal", "steps"],
+    },
+  },
+  {
+    name: "task_next",
+    description: "Return the current step, or start the next todo one. If a step is already doing, return it with a short line.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "task_done",
+    description: "Finish the current step, save agent/time/note/git snapshot, then return the next step in the same reply.",
+    inputSchema: {
+      type: "object",
+      properties: { note: { type: "string" } },
+    },
+  },
+  {
+    name: "task_status",
+    description: "Compact status: goal, done count, last 2 notes, current step, remaining titles (max 5), changed files (max 8).",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+
+function toolsListPayload() {
+  return JSON.stringify({ tools });
+}
+
 const SECRET_PATTERNS = [
   /sk-[A-Za-z0-9]{20,}/g,
   /ghp_[A-Za-z0-9]{36,}/g,
@@ -58,7 +96,11 @@ function gitSnapshot(cwd) {
       const porcelain = cp.execFileSync("git", ["status", "--porcelain"], {
         cwd, stdio: ["pipe", "pipe", "pipe"],
       }).toString();
-      files = porcelain.split(/\r?\n/).filter(Boolean).map(l => l.slice(3)).slice(0, 8);
+      files = porcelain.split(/\r?\n/)
+        .filter(Boolean)
+        .map(l => l.slice(3))
+        .filter(f => !f.startsWith(TASKS_DIR + "/") && f !== ".possum-agent.json" && !f.startsWith(".possum-agent-backup/"))
+        .slice(0, 8);
     } catch { files = []; }
     return { branch, files };
   } catch {
@@ -111,8 +153,8 @@ function newTask(root, goal, stepsArg, dryRun) {
   }
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const steps = stepsArg ? stepsArg.split(";").map(s => s.trim()).filter(Boolean) : [];
-  if (steps.length > MAX_STEPS) throw new Error(`max ${MAX_STEPS} steps`);
-  for (const t of steps) if (t.length > MAX_TITLE) throw new Error(`step title too long (>${MAX_TITLE} chars)`);
+  if (steps.length > MAX_STEPS) throw new Error("Max 8 steps. Group related steps and call task_plan again.");
+  for (const t of steps) if (t.length > MAX_TITLE) throw new Error("Step titles must be 80 characters or less.");
 
   const now = new Date().toISOString();
   const task = {
@@ -136,7 +178,7 @@ function nextStep(root, agent, dryRun) {
     throw new Error("no active task");
   }
   const task = cur.task;
-  if (task.status !== "active") throw new Error("no active task");
+  if (task.status !== "active") throw new Error("No active task. Call task_plan first.");
   const step = task.steps.find(s => s.status === "todo");
   if (!step) {
     const allDone = task.steps.every(s => s.status === "done");
@@ -161,9 +203,9 @@ function doneStep(root, note, agent, dryRun) {
     throw new Error("no active task");
   }
   const task = cur.task;
-  if (task.status !== "active") throw new Error("no active task");
+  if (task.status !== "active") throw new Error("No active task. Call task_plan first.");
   const curStep = task.steps.find(s => s.status === "doing");
-  if (!curStep) throw new Error("no step in progress (doing) to finish");
+  if (!curStep) throw new Error("No step in progress. Call task_next first.");
   if (note) curStep.note = redact(note).slice(0, MAX_NOTE);
   curStep.status = "done";
   curStep.agent = agent || curStep.agent || getAgent(root);
@@ -324,21 +366,18 @@ function taskStats(root) {
   let out = "Token estimates (chars / 4):\n";
   out += `  Active task ledger: ${task ? fmt(JSON.stringify(task).length) : "0"} tokens\n`;
   if (task) {
-    out += `  Usage calls: ${task.usage.calls}, reply chars: ${task.usage.replyChars} (~${fmt(tok(task.usage.replyChars))} tokens)\n`;
+    const avgReply = task.usage.calls > 0
+      ? `${task.usage.replyChars} chars (${fmt(tok(task.usage.replyChars / task.usage.calls))} tokens per reply)`
+      : "no calls yet";
+    out += `  Usage calls: ${task.usage.calls}, reply chars: ${task.usage.replyChars} (${avgReply})\n`;
   }
-  // Tool definitions payload estimate
-  const toolsDef = JSON.stringify([
-    { name: "task_plan", description: "Create and activate a task. Reject more than 8 steps (error says: group steps) and titles over 80 chars.", inputSchema: { type: "object", properties: { goal: { type: "string" }, steps: { type: "array", items: { type: "string" } } }, required: ["goal", "steps"] } },
-    { name: "task_next", description: "Return the current step, or start the next todo one. If a step is already doing, return it with a short line.", inputSchema: { type: "object", properties: {} } },
-    { name: "task_done", description: "Finish the current step, save agent/time/note/git snapshot, then return the next step in the same reply.", inputSchema: { type: "object", properties: { note: { type: "string" } } } },
-    { name: "task_status", description: "Compact status: goal, done count, last 2 notes, current step, remaining titles (max 5), changed files (max 8).", inputSchema: { type: "object", properties: {} } },
-  ]);
-  out += `  MCP tool definitions: ${fmt(tok(toolsDef.length))} tokens (${toolsDef.length} chars)\n`;
+  // MCP tool definitions payload (shared with MCP server)
+  out += `  MCP tool definitions: ${fmt(tok(toolsListPayload().length))} tokens (${toolsListPayload().length} chars)\n`;
   // AGENTS.md block estimate
   const agentsBlock = `<!-- possumagent:tasks:start -->\nIf a task is active, call task_status first and continue from the current step. For long tasks call task_plan (max 8 steps). After each step call task_done with a note of at most 30 words. If there is no MCP, run: possumagent task done --note "...".<!-- possumagent:tasks:end -->\n`;
   out += `  AGENTS.md task block: ${fmt(tok(agentsBlock.length))} tokens\n`;
   out += `  Average reply size: small plain text (<100 chars typical)\n`;
-  out += `  Ledger overhead per task: ~${fmt(tok(500))} tokens (one JSON file + current pointer)\n`;
+  out += `  Ledger overhead per task: ${fmt(tok(500))} tokens (one JSON file + current pointer)\n`;
   return out.trim();
 }
 
@@ -361,6 +400,64 @@ function taskSetup(root, dryRun) {
     if (!dryRun) fs.writeFileSync(agentsMd, "# Project instructions for all agents\n\n" + block);
   }
 
+  // ---------- project-level MCP config for enabled agents ----------
+  let enabledAgents = [];
+  const cfgFile = path.join(root, ".possum-agent.json");
+  try {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+    enabledAgents = cfg.agents || [];
+  } catch { /* no config or invalid - skip agent-specific config */ }
+
+  const mcpEntry = { command: "npx", args: ["-y", "possumagent", "mcp"] };
+  const codexSnippet = `[mcp_servers.possumagent]\ncommand = "npx"\nargs = ["-y","possumagent","mcp"]\n`;
+  const geminiSnippet = JSON.stringify({
+    mcpServers: {
+      possumagent: { command: "npx", args: ["-y", "possumagent", "mcp"] },
+    },
+  }, null, 2);
+
+  // Gemini: .gemini/settings.json (merge, keep other keys and servers)
+  if (enabledAgents.includes("gemini") && !dryRun) {
+    const geminiDir = path.join(root, ".gemini");
+    const geminiFile = path.join(geminiDir, "settings.json");
+    let geminiCfg = {};
+    let geminiInvalid = false;
+    if (fs.existsSync(geminiFile)) {
+      try { geminiCfg = JSON.parse(fs.readFileSync(geminiFile, "utf8")); }
+      catch {
+        geminiInvalid = true;
+        console.log("\nWarning: .gemini/settings.json is invalid JSON, skipping Gemini MCP config.");
+        console.log("Manual snippet:\n" + geminiSnippet.trim());
+      }
+    }
+    if (!geminiInvalid) {
+      geminiCfg.mcpServers = geminiCfg.mcpServers || {};
+      if (!geminiCfg.mcpServers.possumagent) {
+        geminiCfg.mcpServers.possumagent = mcpEntry;
+        fs.mkdirSync(geminiDir, { recursive: true });
+        fs.writeFileSync(geminiFile, JSON.stringify(geminiCfg, null, 2) + "\n");
+      }
+    }
+  }
+
+  // Codex: .codex/config.toml (append table, byte-for-byte preservation)
+  if (enabledAgents.includes("codex") && !dryRun) {
+    const codexDir = path.join(root, ".codex");
+    const codexFile = path.join(codexDir, "config.toml");
+    let codexText = "";
+    let hasPossumagent = false;
+    if (fs.existsSync(codexFile)) {
+      codexText = fs.readFileSync(codexFile, "utf8");
+      hasPossumagent = codexText.includes("[mcp_servers.possumagent]");
+    }
+    if (!hasPossumagent) {
+      const appendix = `\n[mcp_servers.possumagent]\ncommand = "npx"\nargs = ["-y","possumagent","mcp"]\n`;
+      fs.mkdirSync(codexDir, { recursive: true });
+      fs.writeFileSync(codexFile, codexText + appendix);
+      console.log("\nNote: Codex loads project MCP config only for trusted projects.");
+    }
+  }
+
   // MCP server entry in hub mcp.json
   const hub = path.join(cwd, ".agents");
   const mcpFile = path.join(hub, "mcp.json");
@@ -370,7 +467,7 @@ function taskSetup(root, dryRun) {
     try { mcp = JSON.parse(fs.readFileSync(mcpFile, "utf8")); } catch { mcp = { mcpServers: {} }; }
     mcp.mcpServers = mcp.mcpServers || {};
     if (!mcp.mcpServers.possumagent) {
-      mcp.mcpServers.possumagent = { command: "npx", args: ["-y", "possumagent", "mcp"] };
+      mcp.mcpServers.possumagent = mcpEntry;
       mcpChanged = true;
       if (!dryRun) fs.writeFileSync(mcpFile, JSON.stringify(mcp, null, 2) + "\n");
     }
@@ -381,15 +478,8 @@ function taskSetup(root, dryRun) {
     // This is handled by cli.js updateGitignore; here we just mark the dir for gitignore
   }
 
-  // Print copy-paste snippets for agents that need them (never modify global config)
-  const codexSnippet = `[mcp_servers.possumagent]\ncommand = "npx"\nargs = ["-y", "possumagent", "mcp"]\n`;
-  const geminiSnippet = JSON.stringify({
-    mcpServers: {
-      possumagent: { command: "npx", args: ["-y", "possumagent", "mcp"] },
-    },
-  }, null, 2);
-
-  console.log("\nMCP server setup snippets (copy-paste into your agent config, do not edit global files automatically):");
+  // Print copy-paste snippets for reference
+  console.log("\nMCP server setup snippets (for reference, project config written above when possible):");
   console.log("\nCodex (~/.codex/config.toml):");
   console.log(codexSnippet.trim());
   console.log("\nGemini CLI (~/.gemini/settings.json):");
@@ -419,6 +509,6 @@ module.exports = {
   redact, writeJsonAtomic, readJsonResult, gitSnapshot, tasksDir, currentPath, taskPath,
   ensureDir, getCurrent, newTask, nextStep, doneStep, taskStatus, taskReport,
   taskResume, taskList, taskClose, taskAbandon, taskStats, taskSetup, getAgent,
-  incrementUsage,
+  incrementUsage, tools, toolsListPayload,
   MAX_STEPS, MAX_TITLE, MAX_NOTE, TASKS_DIR, CURRENT_FILE,
 };

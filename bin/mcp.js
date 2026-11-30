@@ -7,6 +7,7 @@ const readline = require("readline");
 const tasks = require("./tasks.js");
 
 const PKG = require("../package.json");
+const { tools } = require("./tasks.js");
 const MAX_STEPS = 8;
 const MAX_TITLE = 80;
 const MAX_NOTE = 200;
@@ -34,42 +35,6 @@ function successResponse(id, result) {
   send({ jsonrpc: "2.0", id, result });
 }
 
-// ---------- tool definitions (one-line descriptions) ----------
-const tools = [
-  {
-    name: "task_plan",
-    description: "Create and activate a task. Reject more than 8 steps (error says: group steps) and titles over 80 chars.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        goal: { type: "string" },
-        steps: { type: "array", items: { type: "string" } },
-      },
-      required: ["goal", "steps"],
-    },
-  },
-  {
-    name: "task_next",
-    description: "Return the current step, or start the next todo one. If a step is already doing, return it with a short line.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "task_done",
-    description: "Finish the current step, save agent/time/note/git snapshot, then return the next step in the same reply.",
-    inputSchema: {
-      type: "object",
-      properties: { note: { type: "string" } },
-    },
-  },
-  {
-    name: "task_status",
-    description: "Compact status: goal, done count, last 2 notes, current step, remaining titles (max 5), changed files (max 8).",
-    inputSchema: { type: "object", properties: {} },
-  },
-];
-
-const toolsListPayload = JSON.stringify({ tools });
-
 function stepTotal() {
   const cur = tasks.getCurrent(projectRoot);
   return cur.ok && cur.task ? cur.task.steps.length : 0;
@@ -87,12 +52,12 @@ function trackUsage(replyChars) {
 
 // ---------- tool handlers ----------
 function handleTaskPlan(args) {
-  if (!args || typeof args.goal !== "string" || !args.goal.trim()) throw new Error("goal is required");
-  if (!Array.isArray(args.steps)) throw new Error("steps is required (array of strings)");
-  if (args.steps.length > MAX_STEPS) throw new Error("group steps");
+  if (!args || typeof args.goal !== "string" || !args.goal.trim()) throw new Error("goal is required for task_plan");
+  if (!Array.isArray(args.steps)) throw new Error("steps is required for task_plan");
+  if (args.steps.length > MAX_STEPS) throw new Error("Max 8 steps. Group related steps and call task_plan again.");
   for (const s of args.steps) {
     if (typeof s !== "string") throw new Error("each step must be a string");
-    if (s.length > MAX_TITLE) throw new Error(`title too long (>${MAX_TITLE} chars)`);
+    if (s.length > MAX_TITLE) throw new Error("Step titles must be 80 characters or less.");
   }
   const task = tasks.newTask(projectRoot, args.goal, args.steps.join(";"), false);
   const agent = clientAgent || "unknown";
@@ -106,10 +71,10 @@ function handleTaskNext() {
     if (cur.error === "corrupt-task" || cur.error === "corrupt-current") {
       throw new Error(`task ledger is corrupted (${cur.error}). Fix or remove the corrupted file before continuing.`);
     }
-    throw new Error("no active task");
+    throw new Error("No active task. Call task_plan first.");
   }
   const t = cur.task;
-  if (t.status !== "active") throw new Error("no active task");
+  if (t.status !== "active") throw new Error("No active task. Call task_plan first.");
   const doing = t.steps.find(s => s.status === "doing");
   if (doing) {
     return `Resumed from ${doing.agent || "?"}. Check git diff first.\nStep ${doing.n}/${t.steps.length}: ${doing.title}`;
@@ -125,16 +90,17 @@ function handleTaskDone(args) {
     if (cur.error === "corrupt-task" || cur.error === "corrupt-current") {
       throw new Error(`task ledger is corrupted (${cur.error}). Fix or remove the corrupted file before continuing.`);
     }
-    throw new Error("no active task");
+    throw new Error("No active task. Call task_plan first.");
   }
   const t = cur.task;
-  if (t.status !== "active") throw new Error("no active task");
+  if (t.status !== "active") throw new Error("No active task. Call task_plan first.");
   const curStep = t.steps.find(s => s.status === "doing");
-  if (!cur) throw new Error("no step in progress (doing) to finish");
+  if (!curStep) throw new Error("No step in progress. Call task_next first.");
+  const stepNum = curStep.n;
   const note = args && typeof args.note === "string" ? args.note : null;
   const next = tasks.doneStep(projectRoot, note, clientAgent || undefined, false);
   if (!next) return `Task complete (${t.steps.length}/${t.steps.length}).`;
-  return `Step ${cur.n} done. Next: Step ${next.n}/${t.steps.length}: ${next.title}`;
+  return `Step ${stepNum} done. Next: Step ${next.n}/${t.steps.length}: ${next.title}`;
 }
 
 function handleTaskStatus() {
@@ -184,11 +150,14 @@ async function handleMessage(line) {
       else if (name === "task_next") result = handleTaskNext();
       else if (name === "task_done") result = handleTaskDone(args);
       else if (name === "task_status") result = handleTaskStatus();
-      else throw new Error(`Unknown tool: ${name}`);
+      else {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `Unknown tool: ${name}` } });
+        return;
+      }
       trackUsage(Buffer.byteLength(String(result)));
       successResponse(msg.id, { content: [{ type: "text", text: result }], isError: false });
     } catch (e) {
-      errorResponse(msg.id, -32603, e.message);
+      successResponse(msg.id, { content: [{ type: "text", text: e.message }], isError: true });
     }
     return;
   }

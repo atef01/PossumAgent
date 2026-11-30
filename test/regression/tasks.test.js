@@ -145,7 +145,7 @@ describe("task ledger", () => {
       await taskNext(root, env);
       const res = await taskDone(root, env, "finished step one", "claude");
       assert.strictEqual(res.code, 0);
-      assert.ok(res.stdout.includes("Step done"), "should confirm done");
+      assert.ok(res.stdout.includes("Step 1 done"), "should confirm done: " + res.stdout);
       assert.ok(res.stdout.includes("Next:"), "should show next step");
       const t = readTaskFile(root, readCurrent(root).id);
       assert.strictEqual(t.steps[0].status, "done");
@@ -249,7 +249,7 @@ describe("task ledger", () => {
       const tooMany = Array(9).fill("step").join(";");
       const res = await taskNew(root, env, "too many", tooMany);
       assert.strictEqual(res.code, 1);
-      assert.ok(res.stderr.includes("max 8 steps"), "should reject more than 8 steps");
+      assert.ok(res.stderr.includes("Max 8 steps"), "should reject more than 8 steps: " + res.stderr);
     } finally {
       cleanup(root); cleanupEnv();
     }
@@ -661,6 +661,265 @@ describe("task ledger", () => {
       const res = await runCli(["help"], { cwd: root, env });
       assert.strictEqual(res.code, 0);
       assert.ok(res.stdout.includes("kilo"), "help should list kilo as an agent: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- Bug fix: "Step undefined done." ----------
+
+  test("CLI task done shows correct step number (not undefined)", async () => {
+    const root = makeTempDir("possum-task-done-num-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "step number test", "alpha;beta;gamma");
+      await taskNext(root, env);
+      const res = await taskDone(root, env, "done alpha", "codex");
+      assert.strictEqual(res.code, 0);
+      assert.ok(!res.stdout.includes("undefined"), "should not contain undefined: " + res.stdout);
+      assert.ok(res.stdout.includes("Step 1 done"), "should show step 1 done: " + res.stdout);
+      assert.ok(res.stdout.includes("Step 2"), "should show next step: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- task stats fixes ----------
+
+  test("task stats has no double tilde or undefined", async () => {
+    const root = makeTempDir("possum-task-stats2-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "stats2 test", "one;two");
+      await taskNext(root, env);
+      await taskDone(root, env, "done one", "codex");
+      const res = await taskStats(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(!res.stdout.includes("~~"), "should not have double tilde: " + res.stdout);
+      assert.ok(!res.stdout.includes("undefined"), "should not contain undefined: " + res.stdout);
+      assert.ok(res.stdout.includes("MCP tool definitions"), "should show tool def estimate");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task stats tool-definition matches real payload length", async () => {
+    const root = makeTempDir("possum-task-stats3-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const { spawn } = require("child_process");
+      const MCP_PATH = path.resolve(__dirname, "..", "..", "bin", "mcp.js");
+      const proc = spawn("node", [MCP_PATH, "--cwd=" + root], {
+        cwd: root, env, stdio: ["pipe", "pipe", "pipe"],
+      });
+    let stdout = "";
+    proc.stdout.on("data", (d) => (stdout += d.toString()));
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } } }) + "\n");
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+    proc.stdin.end();
+
+    const parsed = await new Promise((resolve) => {
+      proc.on("close", () => {
+        const lines = stdout.split(/\r?\n/).filter(Boolean);
+        const objs = lines.map(l => { try { return JSON.parse(l); } catch { return null; } });
+        resolve(objs.find(o => o && o.id === 2));
+      });
+    });
+
+      const toolsListPayload = JSON.stringify({ tools: parsed.result.tools });
+      const res = await taskStats(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes(toolsListPayload.length.toString()),
+        `stats should show ${toolsListPayload.length} chars: ${res.stdout}`);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- Git snapshot excludes tool's own files ----------
+
+  test("git snapshot excludes .possum-agent-tasks files", async () => {
+    const root = makeTempDir("possum-task-git-exclude-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const { execFileSync } = require("child_process");
+      execFileSync("git", ["init", "-q"], { cwd: root, stdio: "pipe" });
+      execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: root, stdio: "pipe" });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: root, stdio: "pipe" });
+
+      // Create a real changed file
+      fs.writeFileSync(path.join(root, "real-file.txt"), "real content\n");
+
+      // Create a task and take a snapshot
+      await taskNew(root, env, "git exclude test", "step one");
+      await taskNext(root, env);
+
+      // Read the task file and check git snapshot
+      const cur = readCurrent(root);
+      const t = readTaskFile(root, cur.id);
+      assert.ok(t.steps[0].git, "should have git snapshot");
+      assert.ok(!t.steps[0].git.files.some(f => f.startsWith(".possum-agent-tasks")),
+        "should not include .possum-agent-tasks files: " + JSON.stringify(t.steps[0].git.files));
+      assert.ok(t.steps[0].git.files.includes("real-file.txt"),
+        "should include real changed file: " + JSON.stringify(t.steps[0].git.files));
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("git snapshot excludes .possum-agent.json and .possum-agent-backup", async () => {
+    const root = makeTempDir("possum-task-git-exclude2-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const { execFileSync } = require("child_process");
+      execFileSync("git", ["init", "-q"], { cwd: root, stdio: "pipe" });
+      execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: root, stdio: "pipe" });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: root, stdio: "pipe" });
+
+      // Create a real changed file
+      fs.writeFileSync(path.join(root, "another-file.txt"), "content\n");
+
+      // Create a task and take a snapshot
+      await taskNew(root, env, "git exclude test 2", "step one");
+      await taskNext(root, env);
+
+      const cur = readCurrent(root);
+      const t = readTaskFile(root, cur.id);
+      assert.ok(t.steps[0].git, "should have git snapshot");
+      assert.ok(!t.steps[0].git.files.some(f => f === ".possum-agent.json"),
+        "should not include .possum-agent.json: " + JSON.stringify(t.steps[0].git.files));
+      assert.ok(!t.steps[0].git.files.some(f => f.startsWith(".possum-agent-backup")),
+        "should not include .possum-agent-backup files: " + JSON.stringify(t.steps[0].git.files));
+      assert.ok(t.steps[0].git.files.includes("another-file.txt"),
+        "should include real changed file: " + JSON.stringify(t.steps[0].git.files));
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- task setup writes project-level config ----------
+
+  test("task setup writes .gemini/settings.json for gemini agent", async () => {
+    const root = makeTempDir("possum-task-gemini-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=gemini", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const settingsPath = path.join(root, ".gemini", "settings.json");
+      assert.ok(fs.existsSync(settingsPath), "should create .gemini/settings.json");
+      const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      assert.ok(settings.mcpServers, "should have mcpServers");
+      assert.ok(settings.mcpServers.possumagent, "should have possumagent server");
+      assert.strictEqual(settings.mcpServers.possumagent.command, "npx");
+      assert.deepStrictEqual(settings.mcpServers.possumagent.args, ["-y", "possumagent", "mcp"]);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup merges .gemini/settings.json preserving other keys", async () => {
+    const root = makeTempDir("possum-task-gemini-merge-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=gemini", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // Pre-existing settings.json with other keys
+      const geminiDir = path.join(root, ".gemini");
+      fs.mkdirSync(geminiDir, { recursive: true });
+      fs.writeFileSync(path.join(geminiDir, "settings.json"), JSON.stringify({
+        model: "gemini-2.0",
+        mcpServers: {
+          "other-server": { command: "echo", args: ["hi"] },
+        },
+      }, null, 2));
+
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const settings = JSON.parse(fs.readFileSync(path.join(root, ".gemini", "settings.json"), "utf8"));
+      assert.strictEqual(settings.model, "gemini-2.0", "should preserve model");
+      assert.ok(settings.mcpServers["other-server"], "should preserve other server");
+      assert.ok(settings.mcpServers.possumagent, "should add possumagent");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup skips invalid .gemini/settings.json with warning", async () => {
+    const root = makeTempDir("possum-task-gemini-invalid-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=gemini", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // Pre-existing invalid JSON
+      const geminiDir = path.join(root, ".gemini");
+      fs.mkdirSync(geminiDir, { recursive: true });
+      fs.writeFileSync(path.join(geminiDir, "settings.json"), "{ invalid json }");
+
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Warning"), "should warn about invalid JSON: " + res.stdout);
+      assert.ok(res.stdout.includes("settings.json"), "should mention settings.json: " + res.stdout);
+      // File should not be modified
+      const content = fs.readFileSync(path.join(root, ".gemini", "settings.json"), "utf8");
+      assert.strictEqual(content, "{ invalid json }", "should not overwrite invalid JSON");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup writes .codex/config.toml for codex agent", async () => {
+    const root = makeTempDir("possum-task-codex-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=codex", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const configPath = path.join(root, ".codex", "config.toml");
+      assert.ok(fs.existsSync(configPath), "should create .codex/config.toml");
+      const content = fs.readFileSync(configPath, "utf8");
+      assert.ok(content.includes("[mcp_servers.possumagent]"), "should have possumagent table");
+      assert.ok(content.includes('command = "npx"'), "should have command");
+      assert.ok(content.includes('args = ["-y","possumagent","mcp"]'), "should have args");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup does not duplicate codex config.toml table", async () => {
+    const root = makeTempDir("possum-task-codex-dup-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=codex", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // Pre-existing config.toml with possumagent table
+      const codexDir = path.join(root, ".codex");
+      fs.mkdirSync(codexDir, { recursive: true });
+      fs.writeFileSync(path.join(codexDir, "config.toml"), `[mcp_servers.possumagent]\ncommand = "npx"\nargs = ["-y","possumagent","mcp"]\n`);
+
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const content = fs.readFileSync(path.join(root, ".codex", "config.toml"), "utf8");
+      const matches = (content.match(/\[mcp_servers\.possumagent\]/g) || []).length;
+      assert.strictEqual(matches, 1, "should not duplicate table: " + content);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup does not write agent config for disabled agents", async () => {
+    const root = makeTempDir("possum-task-no-agent-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      // Init with only claude (not gemini or codex)
+      await runCli(["init", "--agents=claude", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      // Should not create .gemini or .codex dirs
+      assert.ok(!fs.existsSync(path.join(root, ".gemini")), "should not create .gemini for disabled agent");
+      assert.ok(!fs.existsSync(path.join(root, ".codex")), "should not create .codex for disabled agent");
     } finally {
       cleanup(root); cleanupEnv();
     }

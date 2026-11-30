@@ -270,9 +270,10 @@ describe("MCP server", () => {
         rpcRequest(2, "tools/call", { name: "task_plan", arguments: { goal: "too many", steps } }),
       ], root, env);
       assert.strictEqual(res.code, 0);
-      const errResp = res.parsed.find(p => p.id === 2);
-      assert.ok(errResp.error, "should return an error");
-      assert.ok(errResp.error.message.includes("group steps"), "error should say group steps: " + errResp.error.message);
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.result, "should return result (not JSON-RPC error)");
+      assert.strictEqual(resp.result.isError, true, "should have isError:true");
+      assert.ok(resp.result.content[0].text.includes("Max 8 steps"), "error should say max 8 steps: " + resp.result.content[0].text);
     } finally {
       cleanup(root); cleanupEnv();
     }
@@ -295,7 +296,7 @@ describe("MCP server", () => {
     }
   });
 
-  test("unknown method returns error -32601", async () => {
+  test("unknown method returns error -32602", async () => {
     const root = makeTempDir("possum-mcp-unknown-");
     const { env, cleanup: cleanupEnv } = buildEnv();
     try {
@@ -305,8 +306,9 @@ describe("MCP server", () => {
         rpcRequest(2, "tools/call", { name: "nonexistent_tool", arguments: {} }),
       ], root, env);
       assert.strictEqual(res.code, 0);
-      const errResp = res.parsed.find(p => p.id === 2);
-      assert.ok(errResp.error, "should return error for unknown tool");
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.error, "should return JSON-RPC error for unknown tool");
+      assert.strictEqual(resp.error.code, -32602, "should use -32602 for unknown tool: " + JSON.stringify(resp.error));
     } finally {
       cleanup(root); cleanupEnv();
     }
@@ -393,6 +395,147 @@ describe("MCP server", () => {
       const hasTaskFile = fs.existsSync(tasksDir) &&
         fs.readdirSync(tasksDir).some(f => f !== "current" && f.endsWith(".json"));
       assert.ok(!hasTaskFile, "notification should not create a task or usage entry");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- Error handling: isError instead of JSON-RPC errors ----------
+
+  test("task_done with no active task returns isError", async () => {
+    const root = makeTempDir("possum-mcp-err-notask-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "task_done", arguments: { note: "oops" } }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.result, "should return result (not JSON-RPC error)");
+      assert.strictEqual(resp.result.isError, true, "should have isError:true");
+      assert.ok(resp.result.content[0].text.includes("No active task"), "should say no active task: " + resp.result.content[0].text);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task_next with no active task returns isError", async () => {
+    const root = makeTempDir("possum-mcp-err-next-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "task_next", arguments: {} }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.result, "should return result (not JSON-RPC error)");
+      assert.strictEqual(resp.result.isError, true, "should have isError:true");
+      assert.ok(resp.result.content[0].text.includes("No active task"), "should say no active task: " + resp.result.content[0].text);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task_plan with 9 steps returns isError with clear message", async () => {
+    const root = makeTempDir("possum-mcp-err-steps-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const steps = Array(9).fill("step");
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "task_plan", arguments: { goal: "too many", steps } }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.result, "should return result (not JSON-RPC error)");
+      assert.strictEqual(resp.result.isError, true, "should have isError:true");
+      assert.ok(resp.result.content[0].text.includes("Max 8 steps"), "should say max 8 steps: " + resp.result.content[0].text);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task_plan with title over 80 chars returns isError", async () => {
+    const root = makeTempDir("possum-mcp-err-title-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const longTitle = "x".repeat(100);
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "task_plan", arguments: { goal: "g", steps: [longTitle] } }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.result, "should return result (not JSON-RPC error)");
+      assert.strictEqual(resp.result.isError, true, "should have isError:true");
+      assert.ok(resp.result.content[0].text.includes("80 characters"), "should mention 80 chars: " + resp.result.content[0].text);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task_done step number is not undefined", async () => {
+    const root = makeTempDir("possum-mcp-err-num-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "task_plan", arguments: { goal: "step num test", steps: ["one", "two"] } }),
+        rpcRequest(3, "tools/call", { name: "task_next", arguments: {} }),
+        rpcRequest(4, "tools/call", { name: "task_done", arguments: { note: "done one" } }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const doneResp = res.parsed.find(p => p.id === 4);
+      assert.ok(doneResp.result, "task_done should succeed");
+      const text = doneResp.result.content[0].text;
+      assert.ok(!text.includes("undefined"), "should not contain 'undefined': " + text);
+      assert.ok(text.includes("Step 1 done"), "should show step number: " + text);
+      assert.ok(text.includes("Step 2"), "should show next step: " + text);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task_done with no step in progress returns isError", async () => {
+    const root = makeTempDir("possum-mcp-err-nostep-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "task_plan", arguments: { goal: "no step", steps: ["one"] } }),
+        rpcRequest(3, "tools/call", { name: "task_done", arguments: { note: "nothing" } }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const resp = res.parsed.find(p => p.id === 3);
+      assert.ok(resp.result, "should return result (not JSON-RPC error)");
+      assert.strictEqual(resp.result.isError, true, "should have isError:true");
+      assert.ok(resp.result.content[0].text.includes("No step in progress"), "should say no step in progress: " + resp.result.content[0].text);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("unknown tool returns JSON-RPC -32602", async () => {
+    const root = makeTempDir("possum-mcp-err-unk-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const res = await mcpSession([
+        rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } }),
+        rpcRequest(2, "tools/call", { name: "nonexistent_tool", arguments: {} }),
+      ], root, env);
+      assert.strictEqual(res.code, 0);
+      const resp = res.parsed.find(p => p.id === 2);
+      assert.ok(resp.error, "should return JSON-RPC error for unknown tool");
+      assert.strictEqual(resp.error.code, -32602, "should use -32602 for unknown tool");
     } finally {
       cleanup(root); cleanupEnv();
     }
