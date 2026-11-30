@@ -159,6 +159,43 @@ describe("pack management", () => {
     }
   });
 
+  test("pack list only shows valid pack directories", async () => {
+    const root = makeTempDir("possum-pack-list-valid-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+
+      const res = await runCli(["pack", "list"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `pack list failed: ${res.stderr}`);
+
+      assert.ok(res.stdout.includes("api"), "should list api pack");
+      assert.ok(res.stdout.includes("data"), "should list data pack");
+      assert.ok(res.stdout.includes("example"), "should list example pack");
+      assert.ok(res.stdout.includes("webapp"), "should list webapp pack");
+
+      assert.ok(!res.stdout.includes("{"), "should not list directories with braces: " + res.stdout);
+      assert.ok(!res.stdout.includes("}"), "should not list directories with braces: " + res.stdout);
+    } finally {
+      cleanup(root);
+      cleanupEnv();
+    }
+  });
+
+  test("pack add rejects invalid pack names", async () => {
+    const root = makeTempDir("possum-pack-invalid-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+
+      const res = await runCli(["pack", "add", "{invalid}"], { cwd: root, env });
+      assert.notStrictEqual(res.code, 0, "invalid pack name should fail");
+      assert.ok(res.stderr.includes("unknown pack"), "should report unknown pack: " + res.stderr);
+    } finally {
+      cleanup(root);
+      cleanupEnv();
+    }
+  });
+
   test("pack add --on-conflict=keep preserves existing file", async () => {
     const root = makeTempDir("possum-pack-keep-");
     const { env, cleanup: cleanupEnv } = buildEnv();

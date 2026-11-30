@@ -112,4 +112,40 @@ describe("initialization", () => {
       cleanupEnv();
     }
   });
+
+  test("init --agents=all --yes generates all six agent folders", async () => {
+    const root = makeTempDir("possum-init-all-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      const res = await runCli(["init", "--agents=all", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `init --agents=all failed: ${res.stderr}`);
+
+      assertExists(`${root}/.claude`, ".claude should exist");
+      assertExists(`${root}/.cursor`, ".cursor should exist");
+      assertExists(`${root}/.codex`, ".codex should exist");
+      assertExists(`${root}/.gemini`, ".gemini should exist");
+      assertExists(`${root}/.github`, ".github should exist");
+      assertExists(`${root}/.kilo`, ".kilo should exist");
+    } finally {
+      cleanup(root);
+      cleanupEnv();
+    }
+  });
+
+  test("init --agents=kilo --yes generates .kilo folder", async () => {
+    const root = makeTempDir("possum-init-kilo-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      const res = await runCli(["init", "--agents=kilo", "--share=skills,rules,prompts", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `init --agents=kilo failed: ${res.stderr}`);
+
+      assertExists(`${root}/.kilo`, ".kilo should exist");
+      assertExists(`${root}/.kilo/skills`, ".kilo/skills should exist");
+      assertExists(`${root}/.kilo/rules`, ".kilo/rules should exist");
+      assertExists(`${root}/.kilo/commands`, ".kilo/commands should exist");
+    } finally {
+      cleanup(root);
+      cleanupEnv();
+    }
+  });
 });

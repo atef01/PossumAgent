@@ -22,6 +22,22 @@ const SHARE_DIRS = ["skills", "docs", "prompts", "rules"];
 const SHARE_ALL = [...SHARE_DIRS, "mcp"];
 const STAMP = new Date().toISOString().replace(/[:.]/g, "-");
 
+// ---------- color (dependency-free ANSI, respects NO_COLOR / TTY) ----------
+const FORCE_COLOR = process.env.FORCE_COLOR === "1" || process.env.FORCE_COLOR === "true";
+const NO_COLOR_ENV = process.env.NO_COLOR !== undefined;
+const TERM_DUMB = process.env.TERM === "dumb";
+const supportsColor = !NO_COLOR_ENV && (FORCE_COLOR || (process.stdout.isTTY && !TERM_DUMB));
+
+const c = {
+  reset: supportsColor ? "\x1b[0m" : "",
+  bold: supportsColor ? "\x1b[1m" : "",
+  red: supportsColor ? "\x1b[31m" : "",
+  green: supportsColor ? "\x1b[32m" : "",
+  yellow: supportsColor ? "\x1b[33m" : "",
+  cyan: supportsColor ? "\x1b[36m" : "",
+  gray: supportsColor ? "\x1b[90m" : "",
+};
+
 const BUILTIN = {
   claude:  { dir: ".claude", map: { skills: "skills", docs: "docs", prompts: "commands", rules: "rules" }, file: "CLAUDE.md", mcp: ".mcp.json" },
   cursor:  { dir: ".cursor", map: { skills: "skills", docs: "docs", prompts: "prompts" }, file: null, mcp: ".cursor/mcp.json", convert: "cursor" },
@@ -46,7 +62,7 @@ const DRY = !!flags["dry-run"];
 let QUIET = false;
 const log = (...a) => console.log(...a);
 const say = (m) => { if (!QUIET) console.log(m); };
-const act = (msg, fn) => { say(`  ${DRY ? "[dry-run] " : ""}${msg}`); if (!DRY) fn(); };
+const act = (msg, fn) => { say(`  ${DRY ? "[dry-run] " : ""}${c.green}${msg}${c.reset}`); if (!DRY) fn(); };
 const csv = (v) => (typeof v === "string" ? v.split(",").map((s) => s.trim()).filter(Boolean) : null);
 const expand = (p) => path.resolve(p.replace(/^~(?=$|[\\/])/, os.homedir()));
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -614,11 +630,14 @@ function packDir(name) {
   return path.join(PACKS, name);
 }
 
+const PACK_NAME_RE = /^[a-z][a-z0-9-]*$/;
+
 function packAvailable() {
   const out = [];
   try {
     for (const n of fs.readdirSync(PACKS)) {
       const d = path.join(PACKS, n);
+      if (!PACK_NAME_RE.test(n)) continue;
       try { if (fs.lstatSync(d).isDirectory()) out.push(n); } catch { }
     }
   } catch { return out; }
@@ -794,8 +813,8 @@ async function packCmd() {
 
 function validate(c) {
   let errors = 0, warns = 0;
-  const err = (m) => { errors++; log(`  ERROR  ${m}`); };
-  const warn = (m) => { warns++; log(`  WARN   ${m}`); };
+  const err = (m) => { errors++; log(`  ${c.red}ERROR${c.reset}  ${m}`); };
+  const warn = (m) => { warns++; log(`  ${c.yellow}WARN${c.reset}   ${m}`); };
   const words = (t) => t.split(/\s+/).filter(Boolean).length;
   const knownFields = new Set(["name", "description"]);
 
@@ -903,7 +922,15 @@ async function init() {
   // 2. agents
   const given = csv(flags.agents) || (pos.length ? pos : null);
   const opts = Object.keys(BUILTIN).map((k) => ({ key: k, label: k }));
-  c.agents = given || (await pickMany("Which agents do you use?", opts, DEFAULT_AGENTS));
+  let agents;
+  if (given && given.includes("all")) {
+    agents = Object.keys(BUILTIN);
+  } else if (given) {
+    agents = given;
+  } else {
+    agents = await pickMany("Which agents do you use?", opts, DEFAULT_AGENTS);
+  }
+  c.agents = agents;
   const bad = c.agents.filter((a) => !BUILTIN[a]);
   if (bad.length) throw new Error(`unknown agent(s): ${bad.join(", ")}. Supported: ${Object.keys(BUILTIN).join(", ")}`);
 
@@ -1156,10 +1183,10 @@ async function importCmd() {
 function doctor() {
   const c = loadCfg();
   let bad = 0, warns = 0, fixable = 0;
-  const ok = (m) => log(`  ok   ${m}`);
-  const fix = (m) => { bad++; log(`  FIX  ${m}`); };
-  const warn = (m) => { warns++; log(`  WARN   ${m}`); };
-  const fixableWarn = (m) => { fixable++; warns++; log(`  WARN   ${m}`); };
+  const ok = (m) => log(`  ${c.green}ok${c.reset}   ${m}`);
+  const fix = (m) => { bad++; log(`  ${c.yellow}FIX${c.reset}  ${m}`); };
+  const warn = (m) => { warns++; log(`  ${c.yellow}WARN${c.reset}   ${m}`); };
+  const fixableWarn = (m) => { fixable++; warns++; log(`  ${c.yellow}WARN${c.reset}   ${m}`); };
   if (!c) { log("  FIX  not set up here. Run: possum-agent init"); process.exitCode = 1; return; }
   const hub = hubPath(c);
   fs.existsSync(hub) ? ok(`shared folder ${display(hub)}`) : fix(`shared folder missing: ${display(hub)}`);
@@ -1412,7 +1439,7 @@ function taskCmd() {
       throw new Error("no active task");
     }
     const task = cur.task;
-    if (task.status !== "active") throw new Error("no active task");
+    if (task.status !== "active") throw new Error("No active task. Call task_plan first.");
     const doing = task.steps.find(s => s.status === "doing");
     if (doing) {
       if (!DRY) tasks.incrementUsage(root, task);
@@ -1426,10 +1453,16 @@ function taskCmd() {
       }
     }
   } else if (sub === "done") {
+    const cur = tasks.getCurrent(root);
+    let finishedStepN = null;
+    if (cur.ok) {
+      const doing = cur.task.steps.find(s => s.status === "doing");
+      if (doing) finishedStepN = doing.n;
+    }
     const next = tasks.doneStep(root, flags.note, flags.agent, DRY);
-    if (!DRY) { const cur = tasks.getCurrent(root); if (cur.ok) tasks.incrementUsage(root, cur.task);
+    if (!DRY) { const cur2 = tasks.getCurrent(root); if (cur2.ok) tasks.incrementUsage(root, cur2.task);
       if (!next) log("Task complete.");
-      else log(`Step done. Next: Step ${next.n}: ${next.title}`);
+      else log(`Step ${finishedStepN} done. Next: Step ${next.n}: ${next.title}`);
     }
   } else if (sub === "report") {
     log(tasks.taskReport(root, !!flags.full));
@@ -1470,51 +1503,51 @@ function mcpCmd() {
 }
 
 function help() {
-  log(`possum-agent: one shared folder for all AI agents
-  init [agents...]        ask: location, agents, link/copy, what to share, starter pack, layers
-  sync [agents...]        re-link everything using the saved choices
-  enable <agent...>       turn on agents      disable <agent...>   turn them off
-  add-agent <name> --dir=.foo [--file=FOO.md] [--map=skills=skills,docs=docs]
-  migrate                 copy existing skills/docs from agent folders into the shared folder
-  import <folder> [--as=skills|docs|prompts|rules] [--move]   copy any folder you point at
-  watch                   re-sync automatically when files change
-  doctor [--fix]          find broken links, bad skills and oversized files
-  stats [--top=N]         estimate token cost of AGENTS.md, skills and docs
-  index on|off            skill and doc index inside AGENTS.md (on by default)
-  uninstall [--restore]   remove links, keep shared files
+  log(`${c.bold}possum-agent${c.reset}: one shared folder for all AI agents
+  ${c.cyan}init${c.reset} [agents...]        ask: location, agents, link/copy, what to share, starter pack, layers
+  ${c.cyan}sync${c.reset} [agents...]        re-link everything using the saved choices
+  ${c.cyan}enable${c.reset} <agent...>       turn on agents      ${c.cyan}disable${c.reset} <agent...>   turn them off
+  ${c.cyan}add-agent${c.reset} <name> --dir=.foo [--file=FOO.md] [--map=skills=skills,docs=docs]
+  ${c.cyan}migrate${c.reset}                 copy existing skills/docs from agent folders into the shared folder
+  ${c.cyan}import${c.reset} <folder> [--as=skills|docs|prompts|rules] [--move]   copy any folder you point at
+  ${c.cyan}watch${c.reset}                   re-sync automatically when files change
+  ${c.cyan}doctor${c.reset} [--fix]          find broken links, bad skills and oversized files
+  ${c.cyan}stats${c.reset} [--top=N]         estimate token cost of AGENTS.md, skills and docs
+  ${c.cyan}index${c.reset} on|off            skill and doc index inside AGENTS.md (on by default)
+  ${c.cyan}uninstall${c.reset} [--restore]   remove links, keep shared files
 
-Content
-  new-skill <name> [--global]    list-skills [--available]
-  install <skill|kind/name>      remove <skill|kind/name> [--yes]
-  validate                       validate skill files (SKILL.md front matter and body)
-  add <github:user/repo|url|path>   update   publish [--remote=URL]
+${c.bold}Content${c.reset}
+  ${c.cyan}new-skill${c.reset} <name> [--global]    ${c.cyan}list-skills${c.reset} [--available]
+  ${c.cyan}install${c.reset} <skill|kind/name>      ${c.cyan}remove${c.reset} <skill|kind/name> [--yes]
+  ${c.cyan}validate${c.reset}                       validate skill files (SKILL.md front matter and body)
+  ${c.cyan}add${c.reset} <github:user/repo\|url\|path>   ${c.cyan}update${c.reset}   ${c.cyan}publish${c.reset} [--remote=URL]
 
-Pack
-  pack list               list available and installed starter packs
-  pack add <name>         install a starter pack into the current project
-  pack remove <name>      remove an installed starter pack [--yes]
+${c.bold}Pack${c.reset}
+  ${c.cyan}pack list${c.reset}               list available and installed starter packs
+  ${c.cyan}pack add${c.reset} <name>         install a starter pack into the current project
+  ${c.cyan}pack remove${c.reset} <name>      remove an installed starter pack [--yes]
 
-Task ledger
-  task new "<goal>" [--steps="a;b;c"]    create and activate a task
-  task status                            compact status of the active task
-  task next                              mark next todo step as doing, print it
-  task done [--note="..."] [--agent=NAME]  finish current step, print next one
-  task report [--full]                   human-readable report of the active task
-  task resume [--to=claude|codex|cursor|gemini]  print a handoff prompt for another agent
-  task list                              list all tasks
-  task close                             mark active task as done
-  task abandon                           mark active task as abandoned
-  task stats                             token estimates for the active task
-  task setup                             add AGENTS.md block and MCP server entry
+${c.bold}Task ledger${c.reset}
+  ${c.cyan}task new${c.reset} "<goal>" [--steps="a;b;c"]    create and activate a task
+  ${c.cyan}task status${c.reset}                            compact status of the active task
+  ${c.cyan}task next${c.reset}                              mark next todo step as doing, print it
+  ${c.cyan}task done${c.reset} [--note="..."] [--agent=NAME]  finish current step, print next one
+  ${c.cyan}task report${c.reset} [--full]                   human-readable report of the active task
+  ${c.cyan}task resume${c.reset} [--to=claude\|codex\|cursor\|gemini]  print a handoff prompt for another agent
+  ${c.cyan}task list${c.reset}                              list all tasks
+  ${c.cyan}task close${c.reset}                             mark active task as done
+  ${c.cyan}task abandon${c.reset}                           mark active task as abandoned
+  ${c.cyan}task stats${c.reset}                             token estimates for the active task
+  ${c.cyan}task setup${c.reset}                             add AGENTS.md block and MCP server entry
 
-MCP server
-  mcp                                    start the MCP server on stdin/stdout
+${c.bold}MCP server${c.reset}
+  ${c.cyan}mcp${c.reset}                                    start the MCP server on stdin/stdout
 
-Init options (skip questions)
-  --local | --external[=PATH]   --agents=claude,cursor   --link | --copy
-  --share=skills,docs,prompts,rules,mcp   --pack=example|empty|webapp|api|data
-  --layers | --no-layers   --migrate | --no-migrate | --include-root | --on-conflict=keep|rename|overwrite   --no-backup   --no-gitignore   --no-index   --yes
-Any command: --dry-run (show changes without making them)
+${c.bold}Init options${c.reset} (skip questions)
+  ${c.cyan}--local${c.reset} | ${c.cyan}--external[=PATH]${c.reset}   ${c.cyan}--agents=claude,cursor${c.reset}   ${c.cyan}--link${c.reset} | ${c.cyan}--copy${c.reset}
+  ${c.cyan}--share=skills,docs,prompts,rules,mcp${c.reset}   ${c.cyan}--pack=example\|empty\|webapp\|api\|data${c.reset}
+  ${c.cyan}--layers${c.reset} | ${c.cyan}--no-layers${c.reset}   ${c.cyan}--migrate${c.reset} | ${c.cyan}--no-migrate${c.reset} | ${c.cyan}--include-root${c.reset} | ${c.cyan}--on-conflict=keep\|rename\|overwrite${c.reset}   ${c.cyan}--no-backup${c.reset}   ${c.cyan}--no-gitignore${c.reset}   ${c.cyan}--no-index${c.reset}   ${c.cyan}--yes${c.reset}
+Any command: ${c.cyan}--dry-run${c.reset} (show changes without making them)
 
 Agents: ${Object.keys(BUILTIN).join(", ")}`);
 }
@@ -1525,6 +1558,6 @@ const COMMANDS = {
 };
 (async () => {
   try { await (COMMANDS[cmd] || help)(); }
-  catch (e) { console.error("Error: " + e.message); process.exitCode = 1; }
+  catch (e) { console.error(c.red + "Error: " + c.reset + e.message); process.exitCode = 1; }
   finally { if (rl) rl.close(); }
 })();
