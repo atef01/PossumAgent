@@ -38,6 +38,33 @@ const c = {
   gray: supportsColor ? "\x1b[90m" : "",
 };
 
+// ---------- raw terminal input ----------
+function enableRawMode() {
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+}
+function disableRawMode() {
+  if (process.stdin.isTTY) process.stdin.setRawMode(false);
+}
+function hideCursor() { process.stdout.write("\x1b[?25l"); }
+function showCursor() { process.stdout.write("\x1b[?25h"); }
+function moveUp(n) { process.stdout.write(`\x1b[${n}A`); }
+function clearLine() { process.stdout.write("\x1b[2K\r"); }
+function readKey() {
+  return new Promise((resolve) => {
+    process.stdin.once("data", (chunk) => resolve(chunk.toString()));
+  });
+}
+
+// ---------- styled prompt helpers ----------
+const pTitle = (t) => `${c.bold}${c.cyan}${t}${c.reset}`;
+const pQuestion = (t) => `${c.bold}${c.cyan}${t}${c.reset}`;
+const pHint = (t) => `${c.gray}${t}${c.reset}`;
+const pOption = (o, focused, isSelected) => {
+  const box = isSelected ? `${c.green}[x]${c.reset}` : `${c.gray}[ ]${c.reset}`;
+  const lab = focused ? `${c.bold}${o.label}${c.reset}` : o.label;
+  return `  ${focused ? "> " : "  "}${box} ${lab}`;
+};
+
 const BUILTIN = {
   claude:  { dir: ".claude", map: { skills: "skills", docs: "docs", prompts: "commands", rules: "rules" }, file: "CLAUDE.md", mcp: ".mcp.json" },
   cursor:  { dir: ".cursor", map: { skills: "skills", docs: "docs", prompts: "prompts" }, file: null, mcp: ".cursor/mcp.json", convert: "cursor" },
@@ -46,7 +73,7 @@ const BUILTIN = {
   copilot: { dir: ".github", map: {}, file: null, mcp: null, convert: "copilot" },
   kilo:  { dir: ".kilo", map: { skills: "skills", rules: "rules", prompts: "commands" }, file: null, mcp: null },
 };
-const DEFAULT_AGENTS = ["claude", "cursor", "codex", "gemini"];
+const DEFAULT_AGENTS = ["claude", "cursor", "codex", "gemini", "kilo"];
 
 // ---------- args ----------
 const root = process.cwd();
@@ -76,7 +103,7 @@ function ask(q) {
     rl.on("line", (l) => (waiters.length ? waiters.shift()(l) : queue.push(l)));
     rl.on("close", () => { closed = true; waiters.splice(0).forEach((w) => w("")); });
   }
-  process.stdout.write(q);
+  process.stdout.write(pQuestion(q));
   return new Promise((res) => {
     if (queue.length) res(queue.shift().trim());
     else if (closed) res("");
@@ -85,30 +112,83 @@ function ask(q) {
 }
 async function pickOne(title, opts, def = 0) {
   if (!INTERACTIVE) return opts[def].key;
-  log(`\n${title}\n`);
-  opts.forEach((o, i) => log(`  ${i + 1}) ${o.label}`));
+  log(`\n${pTitle(title)}\n`);
+  opts.forEach((o, i) => {
+    const marker = i === def ? ` ${c.green}[default]${c.reset}` : "";
+    log(`  ${i + 1}) ${c.cyan}${o.label}${c.reset}${marker}`);
+  });
   for (;;) {
-    const a = await ask(`\nChoose 1-${opts.length} [${def + 1}]: `);
+    const a = await ask(`\n${c.cyan}Choose 1-${opts.length}${c.reset} [${def + 1}]: `);
     if (!a) return opts[def].key;
     const n = +a;
     if (n >= 1 && n <= opts.length) return opts[n - 1].key;
   }
 }
-async function pickMany(title, opts, defKeys) {
+async function pickManyCheckbox(title, opts, defKeys) {
   if (!INTERACTIVE) return defKeys;
-  log(`\n${title}\n`);
-  opts.forEach((o, i) => log(`  ${i + 1}) [${defKeys.includes(o.key) ? "x" : " "}] ${o.label}`));
-  for (;;) {
-    const a = await ask("\nNumbers separated by commas, 'all', or Enter for defaults: ");
-    if (!a) return defKeys;
-    if (a === "all") return opts.map((o) => o.key);
-    const ns = a.split(/[\s,]+/).map(Number);
-    if (ns.every((n) => n >= 1 && n <= opts.length)) return [...new Set(ns.map((n) => opts[n - 1].key))];
+  if (rl) { rl.close(); rl = null; }
+
+  const selected = new Set(defKeys);
+  let focused = 0;
+  const totalLines = opts.length + 3; // blank + title + options + hint
+
+  const draw = (first) => {
+    if (!first) moveUp(totalLines - 1);
+    clearLine(); process.stdout.write("\n");
+    clearLine(); process.stdout.write(pTitle(title) + "\n");
+    opts.forEach((o, i) => {
+      clearLine();
+      process.stdout.write(pOption(o, i === focused, selected.has(o.key)) + "\n");
+    });
+    clearLine();
+    process.stdout.write(pHint("↑/↓ navigate · Space toggle · Enter confirm · a=all · n=none · Ctrl+C cancel") + "\n");
+  };
+
+  enableRawMode();
+  process.stdin.resume();
+  hideCursor();
+
+  try {
+    draw(true);
+    for (;;) {
+      const key = await readKey();
+
+      if (key === "\x03") { // Ctrl+C
+        showCursor();
+        process.stdout.write("\n");
+        disableRawMode();
+        throw new Error("cancelled");
+      }
+      if (key === "\x1b[A") { focused = (focused - 1 + opts.length) % opts.length; draw(); }
+      else if (key === "\x1b[B") { focused = (focused + 1) % opts.length; draw(); }
+      else if (key === " ") {
+        const k = opts[focused].key;
+        selected.has(k) ? selected.delete(k) : selected.add(k);
+        draw();
+      }
+      else if (key === "\r" || key === "\n") {
+        showCursor();
+        process.stdout.write("\n");
+        disableRawMode();
+        return [...selected];
+      }
+      else if (key === "a" || key === "A") {
+        opts.forEach((o) => selected.add(o.key));
+        draw();
+      }
+      else if (key === "n" || key === "N") {
+        selected.clear();
+        draw();
+      }
+    }
+  } finally {
+    showCursor();
+    disableRawMode();
   }
 }
 async function yesNo(q, def) {
   if (!INTERACTIVE) return def;
-  const a = (await ask(`${q} [${def ? "Y/n" : "y/N"}]: `)).toLowerCase();
+  const a = (await ask(pQuestion(q) + ` [${def ? c.green + "Y" + c.reset + "/" + c.gray + "n" + c.reset : c.gray + "y" + c.reset + "/" + c.red + "N" + c.reset}]: `)).toLowerCase();
   return a ? a.startsWith("y") : def;
 }
 
@@ -530,7 +610,7 @@ async function chooseImports(c, found) {
   const defs = found.map((f, i) => (f.rootLevel ? null : String(i))).filter((x) => x !== null);
   let keys;
   if (INTERACTIVE && !flags.migrate)
-    keys = await pickMany("Copy which of these into the shared folder?", found.map((f, i) => ({ key: String(i), label: label(f) })), defs);
+    keys = await pickManyCheckbox("Copy which of these into the shared folder?", found.map((f, i) => ({ key: String(i), label: label(f) })), defs);
   else {
     keys = found.map((f, i) => (f.rootLevel && !flags["include-root"] ? null : String(i))).filter((x) => x !== null);
     found.forEach((f, i) => log(`  ${keys.includes(String(i)) ? "copy " : "skip "} ${label(f)}`));
@@ -928,7 +1008,7 @@ async function init() {
   } else if (given) {
     agents = given;
   } else {
-    agents = await pickMany("Which agents do you use?", opts, DEFAULT_AGENTS);
+    agents = await pickManyCheckbox("Which agents do you use?", opts, DEFAULT_AGENTS);
   }
   c.agents = agents;
   const bad = c.agents.filter((a) => !BUILTIN[a]);
@@ -941,7 +1021,7 @@ async function init() {
   ], 0);
 
   // 4. what to share
-  c.share = csv(flags.share) || (await pickMany("What should be shared?", [
+  c.share = csv(flags.share) || (await pickManyCheckbox("What should be shared?", [
     { key: "skills", label: "skills" }, { key: "docs", label: "docs" }, { key: "prompts", label: "prompts (commands)" },
     { key: "rules", label: "rules" }, { key: "mcp", label: "MCP server config (mcp.json)" },
   ], ["skills", "docs"]));
