@@ -655,6 +655,70 @@ function summarizeImport(c, r) {
 
 // ---------- sources ----------
 const git = (args, cwd) => cp.execFileSync("git", args, { cwd, stdio: "pipe" }).toString();
+
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-\.]+))?$/;
+
+function npmViewVersion() {
+  try {
+    const out = cp.execFileSync("npm", ["view", "possumagent", "version"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    const v = out.trim();
+    if (!v || !SEMVER_RE.test(v)) return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+function parseSemver(v) {
+  const m = v.match(SEMVER_RE);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split(".") : null,
+  };
+}
+
+function versionCompare(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (const key of ["major", "minor", "patch"]) {
+    if (pa[key] < pb[key]) return -1;
+    if (pa[key] > pb[key]) return 1;
+  }
+  if (pa.pre === null && pb.pre === null) return 0;
+  if (pa.pre === null) return 1;
+  if (pb.pre === null) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa.pre[i];
+    const vb = pb.pre[i];
+    if (va === undefined) return -1;
+    if (vb === undefined) return 1;
+    const na = Number(va);
+    const nb = Number(vb);
+    if (Number.isNaN(na) && Number.isNaN(nb)) {
+      if (va < vb) return -1;
+      if (va > vb) return 1;
+    } else if (Number.isNaN(na)) {
+      return 1;
+    } else if (Number.isNaN(nb)) {
+      return -1;
+    } else if (na < nb) {
+      return -1;
+    } else if (na > nb) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 function sourceDir(spec, fetch) {
   const local = expand(spec);
   if (fs.existsSync(local)) return local;
@@ -1137,6 +1201,24 @@ function add() {
 }
 function update() {
   const c = need();
+
+  // Self-update check
+  const pkgVersion = require("../package.json").version;
+  const latest = npmViewVersion();
+  if (latest === null) {
+    say(`  ${c.yellow}WARN${c.reset}  could not check latest version (npm/network unavailable)`);
+  } else {
+    const cmp = versionCompare(latest, pkgVersion);
+    if (cmp > 0) {
+      say(`  ${c.cyan}update available${c.reset}: ${pkgVersion} → ${latest}`);
+      say(`  run: npm install -g possumagent@latest`);
+    } else if (cmp < 0) {
+      say(`  ${c.green}ahead of registry${c.reset}: ${pkgVersion} > ${latest}`);
+    } else {
+      say(`  ${c.green}up to date${c.reset}: ${pkgVersion}`);
+    }
+  }
+
   if (!c.sources.length) { log("No sources yet. Add one: possum-agent add github:user/repo"); return; }
   let n = 0;
   for (const s of c.sources) {
