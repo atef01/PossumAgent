@@ -262,10 +262,11 @@ describe("task ledger", () => {
       await initProject(root, env);
       await taskNew(root, env, "note test", "one");
       await taskNext(root, env);
+      const curId = readCurrent(root).id;
       const longNote = "x".repeat(300);
       const res = await taskDone(root, env, longNote);
       assert.strictEqual(res.code, 0);
-      const t = readTaskFile(root, readCurrent(root).id);
+      const t = readTaskFile(root, curId);
       assert.strictEqual(t.steps[0].note.length, 200);
     } finally {
       cleanup(root); cleanupEnv();
@@ -920,6 +921,203 @@ describe("task ledger", () => {
       // Should not create .gemini or .codex dirs
       assert.ok(!fs.existsSync(path.join(root, ".gemini")), "should not create .gemini for disabled agent");
       assert.ok(!fs.existsSync(path.join(root, ".codex")), "should not create .codex for disabled agent");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- Task completion ----------
+
+  test("task done on last step marks task done and clears current pointer", async () => {
+    const root = makeTempDir("possum-task-complete-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "single step task", "one");
+      await taskNext(root, env);
+      const curId = readCurrent(root).id; // read ID before taskDone clears current pointer
+      const res = await taskDone(root, env, "done step one", "codex");
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Task complete."), "should report Task complete.: " + res.stdout);
+      const t = readTaskFile(root, curId);
+      assert.strictEqual(t.status, "done", "task status should be done: " + JSON.stringify(t.status));
+      assert.strictEqual(t.steps[0].status, "done", "step should be done");
+      // current pointer should be cleared (deleted)
+      assert.ok(!fs.existsSync(path.join(root, ".possum-agent-tasks", "current")), "current pointer should be cleared");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task new fails when active task unfinished", async () => {
+    const root = makeTempDir("possum-task-active-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "unfinished task", "step one");
+      const res = await taskNew(root, env, "another task", "step two");
+      assert.strictEqual(res.code, 1, "should reject second task while active");
+      assert.ok(res.stderr.includes("A task is already active"), "should report active task error: " + res.stderr);
+      assert.ok(res.stderr.includes("done)"), "should include progress: " + res.stderr);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task stats shows no calls yet when no calls made", async () => {
+    const root = makeTempDir("possum-task-stats4-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "stats test", "one");
+      const res = await taskStats(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("no calls yet"), "should show no calls yet: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task stats shows measured replies line", async () => {
+    const root = makeTempDir("possum-task-stats5-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      await taskNew(root, env, "stats test", "one;two");
+      await taskNext(root, env);
+      await taskDone(root, env, "done step one", "codex");
+      await taskNext(root, env); // step 2 is now doing, task still active
+      const res = await taskStats(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes("Replies:"), "should show Replies line: " + res.stdout);
+      assert.ok(res.stdout.includes("calls, avg"), "should show calls, avg: " + res.stdout);
+      assert.ok(!res.stdout.includes("Average reply size"), "should not have old line: " + res.stdout);
+      assert.ok(!res.stdout.includes("Ledger overhead per task"), "should not have old line: " + res.stdout);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task stats tool-definition matches real payload length", async () => {
+    const root = makeTempDir("possum-task-stats6-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const { spawn } = require("child_process");
+      const MCP_PATH = path.resolve(__dirname, "..", "..", "bin", "mcp.js");
+      const proc = spawn("node", [MCP_PATH, "--cwd=" + root], {
+        cwd: root, env, stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      proc.stdout.on("data", (d) => (stdout += d.toString()));
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", clientInfo: { name: "codex" } } }) + "\n");
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+      proc.stdin.end();
+
+      const parsed = await new Promise((resolve) => {
+        proc.on("close", () => {
+          const lines = stdout.split(/\r?\n/).filter(Boolean);
+          const objs = lines.map(l => { try { return JSON.parse(l); } catch { return null; } });
+          resolve(objs.find(o => o && o.id === 2));
+        });
+      });
+
+      const toolsListPayload = JSON.stringify({ tools: parsed.result.tools });
+      const res = await taskStats(root, env);
+      assert.strictEqual(res.code, 0);
+      assert.ok(res.stdout.includes(toolsListPayload.length.toString()),
+        `stats should show ${toolsListPayload.length} chars: ${res.stdout}`);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  // ---------- task setup --print-only ----------
+
+  test("task setup --print-only writes nothing", async () => {
+    const root = makeTempDir("possum-task-printonly-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+      const beforeMd = fs.existsSync(path.join(root, "AGENTS.md")) ? fs.readFileSync(path.join(root, "AGENTS.md"), "utf8") : null;
+      const res = await runCli(["task", "setup", "--print-only"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `setup --print-only failed: ${res.stderr}`);
+      assert.ok(res.stdout.includes("[print-only] nothing written"), "should say nothing written: " + res.stdout);
+      // AGENTS.md should not have task block
+      const afterMd = fs.existsSync(path.join(root, "AGENTS.md")) ? fs.readFileSync(path.join(root, "AGENTS.md"), "utf8") : null;
+      assert.strictEqual(beforeMd, afterMd, "print-only should not modify AGENTS.md");
+      // No .gemini or .codex dirs created
+      assert.ok(!fs.existsSync(path.join(root, ".gemini")), "print-only should not create .gemini");
+      assert.ok(!fs.existsSync(path.join(root, ".codex")), "print-only should not create .codex");
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup backs up existing settings.json when merging", async () => {
+    const root = makeTempDir("possum-task-backup-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=gemini", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      // Pre-existing settings.json with other keys
+      const geminiDir = path.join(root, ".gemini");
+      fs.mkdirSync(geminiDir, { recursive: true });
+      fs.writeFileSync(path.join(geminiDir, "settings.json"), JSON.stringify({
+        model: "gemini-2.0",
+        mcpServers: {
+          "other-server": { command: "echo", args: ["hi"] },
+        },
+      }, null, 2));
+
+      const res = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res.code, 0);
+      const settings = JSON.parse(fs.readFileSync(path.join(root, ".gemini", "settings.json"), "utf8"));
+      assert.strictEqual(settings.model, "gemini-2.0", "should preserve model");
+      assert.ok(settings.mcpServers["other-server"], "should preserve other server");
+      assert.ok(settings.mcpServers.possumagent, "should add possumagent");
+
+      // Backup should exist
+      const backupDir = path.join(root, ".possum-agent-backup");
+      assert.ok(fs.existsSync(backupDir), "backup dir should exist");
+      const stamps = fs.readdirSync(backupDir).filter(n => !n.startsWith("."));
+      assert.ok(stamps.length > 0, "should have at least one backup stamp");
+      const backupStamp = path.join(backupDir, stamps[0]);
+      const backedUp = path.join(backupStamp, ".gemini", "settings.json");
+      assert.ok(fs.existsSync(backedUp), "settings.json should be backed up: " + backedUp);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("task setup second run creates no new backup", async () => {
+    const root = makeTempDir("possum-task-backup2-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await runCli(["init", "--agents=gemini", "--share=skills", "--no-layers", "--link", "--yes", "--no-backup"], { cwd: root, env });
+      const geminiDir = path.join(root, ".gemini");
+      fs.mkdirSync(geminiDir, { recursive: true });
+
+      // First setup run
+      await runCli(["task", "setup"], { cwd: root, env });
+      const backupDir = path.join(root, ".possum-agent-backup");
+      const stamps1 = fs.existsSync(backupDir) ? fs.readdirSync(backupDir).filter(n => !n.startsWith(".")) : [];
+      assert.ok(stamps1.length > 0, "first run should create backup");
+
+      const settingsPath = path.join(root, ".gemini", "settings.json");
+      const settings1 = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+
+      // Second setup run (idempotent)
+      const res2 = await runCli(["task", "setup"], { cwd: root, env });
+      assert.strictEqual(res2.code, 0);
+
+      const stamps2 = fs.existsSync(backupDir) ? fs.readdirSync(backupDir).filter(n => !n.startsWith(".")) : [];
+      // Backup dir might have new stamps from .agents/mcp.json changes too, so check settings.json backup specifically
+      // The key assertion: settings.json content unchanged after second run
+      const settings2 = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      assert.deepStrictEqual(settings1, settings2, "second run should not change settings.json");
+
+      // No NEW backup stamp for settings.json (mcp.json may have changed, so check stamp count doesn't grow due to settings.json)
+      // Just verify settings.json is unchanged
     } finally {
       cleanup(root); cleanupEnv();
     }

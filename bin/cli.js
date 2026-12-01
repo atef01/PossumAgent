@@ -1585,7 +1585,7 @@ function taskCmd() {
   const sub = pos[0] || "help";
   const c = loadCfg();
   if (sub === "new") {
-    if (!pos[1]) throw new Error('usage: possum-agent task new "<goal>" [--steps="a;b;c"]');
+    if (!pos[1]) throw new Error('usage: possumagent task new "<goal>" [--steps="a;b;c"]');
     const t = tasks.newTask(root, pos[1], flags.steps, DRY);
     if (!DRY) log(`Task ${t.id} active: ${t.goal} (${t.steps.length} step${t.steps.length === 1 ? "" : "s"})`);
     else log(`[dry-run] would create task: ${pos[1]}`);
@@ -1643,12 +1643,12 @@ function taskCmd() {
   } else if (sub === "stats") {
     log(tasks.taskStats(root));
   } else if (sub === "setup") {
-    const r = tasks.taskSetup(root, DRY);
-    if (DRY) log("[dry-run] setup would write AGENTS.md task block and mcp.json entry");
+    const r = tasks.taskSetup(root, DRY, !!flags["print-only"]);
+    if (flags["print-only"]) log("[print-only] nothing written");
+    else if (!r.agentsMdChanged && !r.mcpChanged) log("Setup already applied (idempotent).");
     else {
       if (r.agentsMdChanged) log("Added task ledger block to AGENTS.md");
-      if (r.mcpChanged) log("Added possumagent MCP server entry to .agents/mcp.json");
-      if (!r.agentsMdChanged && !r.mcpChanged) log("Setup already applied (idempotent).");
+      if (r.mcpChanged) log("Added possumagent MCP server entry to .agents/mcp.json and project config");
     }
   } else {
     throw new Error(`unknown task command: ${sub}. Use: new, status, next, done, report, resume, list, close, abandon, stats, setup`);

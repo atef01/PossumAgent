@@ -149,7 +149,7 @@ function newTask(root, goal, stepsArg, dryRun) {
   ensureDir(root);
   const cur = getCurrent(root);
   if (cur.ok && cur.task && cur.task.status === "active") {
-    throw new Error("an active task already exists. Close it first: possum-agent task close");
+    throw new Error("A task is already active (" + cur.task.steps.filter(s => s.status === "done").length + "/" + cur.task.steps.length + " done). Call task_status to continue it, or ask the user to run: possumagent task abandon");
   }
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const steps = stepsArg ? stepsArg.split(";").map(s => s.trim()).filter(Boolean) : [];
@@ -213,25 +213,45 @@ function doneStep(root, note, agent, dryRun) {
   curStep.git = gitSnapshot(root);
   task.updatedAt = new Date().toISOString();
   const next = task.steps.find(s => s.status === "todo");
-  if (next && !dryRun) {
+  if (!next) {
+    // all steps done; mark task complete and clear active pointer
+    task.status = "done";
+    if (!dryRun) writeJsonAtomic(taskPath(root, task.id), task);
+    fs.unlinkSync(currentPath(root));
+    return null;
+  }
+  if (!dryRun) {
     next.status = "doing";
     next.agent = agent || getAgent(root) || null;
     next.startedAt = new Date().toISOString();
     next.git = gitSnapshot(root);
+    writeJsonAtomic(taskPath(root, task.id), task);
   }
-  if (!dryRun) writeJsonAtomic(taskPath(root, task.id), task);
   return next;
 }
 
 function taskStatus(root) {
   const cur = getCurrent(root);
+  let task = cur.ok ? cur.task : null;
   if (!cur.ok) {
     if (cur.error === "corrupt-task" || cur.error === "corrupt-current") {
       return `Error: task ledger is corrupted (${cur.error}). Fix or remove the corrupted file before continuing.`;
     }
-    return "No active task.";
   }
-  const task = cur.task;
+  if (!task) {
+    // No active task pointer; fall back to the most recent task file
+    const d = tasksDir(root);
+    if (!fs.existsSync(d)) return "No active task.";
+    const files = fs.readdirSync(d).filter(f => f !== "current" && f.endsWith(".json"));
+    if (files.length === 0) return "No active task.";
+    files.sort((a, b) => {
+      const pa = path.join(d, a);
+      const pb = path.join(d, b);
+      return fs.statSync(pb).mtimeMs - fs.statSync(pa).mtimeMs;
+    });
+    try { task = JSON.parse(fs.readFileSync(path.join(d, files[0]), "utf8")); }
+    catch { return "No active task."; }
+  }
   const doing = task.steps.find(s => s.status === "doing");
   if (doing) doing.git = gitSnapshot(root);
   const todo = task.steps.filter(s => s.status === "todo").map(s => s.title);
@@ -282,13 +302,26 @@ function taskReport(root, full) {
 
 function taskResume(root, to) {
   const cur = getCurrent(root);
+  let task = cur.ok ? cur.task : null;
   if (!cur.ok) {
     if (cur.error === "corrupt-task" || cur.error === "corrupt-current") {
       return `Error: task ledger is corrupted (${cur.error}). Fix or remove the corrupted file before continuing.`;
     }
-    return "No active task to resume.";
   }
-  const task = cur.task;
+  if (!task) {
+    // No active task; fall back to most recent task
+    const d = tasksDir(root);
+    if (!fs.existsSync(d)) return "No active task to resume.";
+    const files = fs.readdirSync(d).filter(f => f !== "current" && f.endsWith(".json"));
+    if (files.length === 0) return "No active task to resume.";
+    files.sort((a, b) => {
+      const pa = path.join(d, a);
+      const pb = path.join(d, b);
+      return fs.statSync(pb).mtimeMs - fs.statSync(pa).mtimeMs;
+    });
+    try { task = JSON.parse(fs.readFileSync(path.join(d, files[0]), "utf8")); }
+    catch { return "No active task to resume."; }
+  }
   const done = task.steps.filter(s => s.status === "done").map(s => `Step ${s.n}: ${s.title}`);
   const doing = task.steps.find(s => s.status === "doing");
   const todo = task.steps.filter(s => s.status === "todo").map(s => `Step ${s.n}: ${s.title}`);
@@ -367,21 +400,19 @@ function taskStats(root) {
   out += `  Active task ledger: ${task ? fmt(JSON.stringify(task).length) : "0"} tokens\n`;
   if (task) {
     const avgReply = task.usage.calls > 0
-      ? `${task.usage.replyChars} chars (${fmt(tok(task.usage.replyChars / task.usage.calls))} tokens per reply)`
+      ? `${task.usage.replyChars / task.usage.calls} chars (${fmt(tok(task.usage.replyChars / task.usage.calls))} tokens per reply)`
       : "no calls yet";
-    out += `  Usage calls: ${task.usage.calls}, reply chars: ${task.usage.replyChars} (${avgReply})\n`;
+    out += `  Replies: ${task.usage.calls} calls, avg ${avgReply}\n`;
   }
   // MCP tool definitions payload (shared with MCP server)
   out += `  MCP tool definitions: ${fmt(tok(toolsListPayload().length))} tokens (${toolsListPayload().length} chars)\n`;
   // AGENTS.md block estimate
   const agentsBlock = `<!-- possumagent:tasks:start -->\nIf a task is active, call task_status first and continue from the current step. For long tasks call task_plan (max 8 steps). After each step call task_done with a note of at most 30 words. If there is no MCP, run: possumagent task done --note "...".<!-- possumagent:tasks:end -->\n`;
   out += `  AGENTS.md task block: ${fmt(tok(agentsBlock.length))} tokens\n`;
-  out += `  Average reply size: small plain text (<100 chars typical)\n`;
-  out += `  Ledger overhead per task: ${fmt(tok(500))} tokens (one JSON file + current pointer)\n`;
   return out.trim();
 }
 
-function taskSetup(root, dryRun) {
+function taskSetup(root, dryRun, printOnly) {
   const cwd = root;
   const agentsMd = path.join(cwd, "AGENTS.md");
   const start = "<!-- possumagent:tasks:start -->";
@@ -389,15 +420,39 @@ function taskSetup(root, dryRun) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const block = `${start}\nIf a task is active, call task_status first and continue from the current step. For long tasks call task_plan (max 8 steps). After each step call task_done with a note of at most 30 words. If there is no MCP, run: possumagent task done --note "...".${end}\n`;
 
+  // Backup helper: copy existing file to .possum-agent-backup/<timestamp>/<rel path>
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  function backupIfExists(filePath) {
+    if (!fs.existsSync(filePath)) return false;
+    const destDir = path.join(root, ".possum-agent-backup", stamp, path.relative(root, filePath));
+    fs.mkdirSync(path.dirname(destDir), { recursive: true });
+    fs.copyFileSync(filePath, destDir);
+    console.log(`  backup ${path.relative(root, filePath)} -> .possum-agent-backup/${stamp}/${path.relative(root, filePath)}`);
+    return true;
+  }
+
   let changed = false;
-  if (fs.existsSync(agentsMd)) {
-    let t = fs.readFileSync(agentsMd, "utf8");
-    const re = new RegExp(`\\n?${esc(start)}[\\s\\S]*?${esc(end)}\\n?`);
-    const next = re.test(t) ? t.replace(re, () => block) : t.replace(/\n*$/, "\n") + "\n" + block;
-    if (next !== t) { changed = true; if (!dryRun) fs.writeFileSync(agentsMd, next); }
+  let agentsMdChanged = false;
+  let mcpChanged = false;
+
+  // ---------- AGENTS.md block ----------
+  if (!printOnly) {
+    if (fs.existsSync(agentsMd)) {
+      let t = fs.readFileSync(agentsMd, "utf8");
+      const re = new RegExp(`\\n?${esc(start)}[\\s\\S]*?${esc(end)}\\n?`);
+      const next = re.test(t) ? t.replace(re, () => block) : t.replace(/\n*$/, "\n") + "\n" + block;
+      if (next !== t) {
+        changed = true; agentsMdChanged = true;
+        if (!dryRun) { backupIfExists(agentsMd); fs.writeFileSync(agentsMd, next); }
+      }
+    } else {
+      changed = true; agentsMdChanged = true;
+      if (!dryRun) { backupIfExists(agentsMd); fs.writeFileSync(agentsMd, "# Project instructions for all agents\n\n" + block); }
+    }
   } else {
-    changed = true;
-    if (!dryRun) fs.writeFileSync(agentsMd, "# Project instructions for all agents\n\n" + block);
+    // print-only: just show what would be written
+    console.log("AGENTS.md would be written with task ledger block:");
+    console.log(block);
   }
 
   // ---------- project-level MCP config for enabled agents ----------
@@ -417,33 +472,38 @@ function taskSetup(root, dryRun) {
   }, null, 2);
 
   // Gemini: .gemini/settings.json (merge, keep other keys and servers)
+  const geminiFile = path.join(root, ".gemini", "settings.json");
   if (enabledAgents.includes("gemini") && !dryRun) {
-    const geminiDir = path.join(root, ".gemini");
-    const geminiFile = path.join(geminiDir, "settings.json");
     let geminiCfg = {};
     let geminiInvalid = false;
     if (fs.existsSync(geminiFile)) {
       try { geminiCfg = JSON.parse(fs.readFileSync(geminiFile, "utf8")); }
       catch {
         geminiInvalid = true;
-        console.log("\nWarning: .gemini/settings.json is invalid JSON, skipping Gemini MCP config.");
+        if (!printOnly) console.log("\nWarning: .gemini/settings.json is invalid JSON, skipping Gemini MCP config.");
         console.log("Manual snippet:\n" + geminiSnippet.trim());
       }
     }
     if (!geminiInvalid) {
       geminiCfg.mcpServers = geminiCfg.mcpServers || {};
       if (!geminiCfg.mcpServers.possumagent) {
-        geminiCfg.mcpServers.possumagent = mcpEntry;
-        fs.mkdirSync(geminiDir, { recursive: true });
-        fs.writeFileSync(geminiFile, JSON.stringify(geminiCfg, null, 2) + "\n");
+        if (printOnly) {
+          console.log("Gemini MCP entry would be added to " + path.relative(root, geminiFile));
+          console.log(geminiSnippet.trim());
+        } else {
+          backupIfExists(geminiFile);
+          geminiCfg.mcpServers.possumagent = mcpEntry;
+          fs.mkdirSync(path.dirname(geminiFile), { recursive: true });
+          fs.writeFileSync(geminiFile, JSON.stringify(geminiCfg, null, 2) + "\n");
+          mcpChanged = true;
+        }
       }
     }
   }
 
-  // Codex: .codex/config.toml (append table, byte-for-byte preservation)
+  // Codex: .codex/config.toml (append table)
+  const codexFile = path.join(root, ".codex", "config.toml");
   if (enabledAgents.includes("codex") && !dryRun) {
-    const codexDir = path.join(root, ".codex");
-    const codexFile = path.join(codexDir, "config.toml");
     let codexText = "";
     let hasPossumagent = false;
     if (fs.existsSync(codexFile)) {
@@ -451,39 +511,50 @@ function taskSetup(root, dryRun) {
       hasPossumagent = codexText.includes("[mcp_servers.possumagent]");
     }
     if (!hasPossumagent) {
-      const appendix = `\n[mcp_servers.possumagent]\ncommand = "npx"\nargs = ["-y","possumagent","mcp"]\n`;
-      fs.mkdirSync(codexDir, { recursive: true });
-      fs.writeFileSync(codexFile, codexText + appendix);
-      console.log("\nNote: Codex loads project MCP config only for trusted projects.");
+      if (printOnly) {
+        console.log("Codex MCP entry would be added to " + path.relative(root, codexFile));
+        console.log(codexSnippet.trim());
+      } else {
+        backupIfExists(codexFile);
+        const appendix = `\n[mcp_servers.possumagent]\ncommand = "npx"\nargs = ["-y","possumagent","mcp"]\n`;
+        fs.mkdirSync(path.dirname(codexFile), { recursive: true });
+        fs.writeFileSync(codexFile, codexText + appendix);
+        console.log("\nNote: Codex loads project MCP config only for trusted projects.");
+        mcpChanged = true;
+      }
     }
   }
 
   // MCP server entry in hub mcp.json
   const hub = path.join(cwd, ".agents");
   const mcpFile = path.join(hub, "mcp.json");
-  let mcpChanged = false;
-  if (fs.existsSync(hub) && fs.existsSync(mcpFile)) {
+  if (!printOnly && fs.existsSync(hub) && fs.existsSync(mcpFile)) {
     let mcp;
     try { mcp = JSON.parse(fs.readFileSync(mcpFile, "utf8")); } catch { mcp = { mcpServers: {} }; }
     mcp.mcpServers = mcp.mcpServers || {};
     if (!mcp.mcpServers.possumagent) {
       mcp.mcpServers.possumagent = mcpEntry;
       mcpChanged = true;
-      if (!dryRun) fs.writeFileSync(mcpFile, JSON.stringify(mcp, null, 2) + "\n");
+      backupIfExists(mcpFile);
+      fs.writeFileSync(mcpFile, JSON.stringify(mcp, null, 2) + "\n");
+    }
+  } else if (printOnly && fs.existsSync(hub) && fs.existsSync(mcpFile)) {
+    let mcp;
+    try { mcp = JSON.parse(fs.readFileSync(mcpFile, "utf8")); } catch { mcp = { mcpServers: {} }; }
+    mcp.mcpServers = mcp.mcpServers || {};
+    if (!mcp.mcpServers.possumagent) {
+      console.log("Hub MCP entry would be added to " + path.relative(root, mcpFile));
+      mcpChanged = true;
     }
   }
 
-  if (!dryRun) {
-    // Add .possum-agent-tasks/ to .gitignore via the managed block
-    // This is handled by cli.js updateGitignore; here we just mark the dir for gitignore
+  // Print copy-paste snippets for reference (only in print-only mode, or always for reference)
+  if (printOnly) {
+    console.log("\nCodex (~/.codex/config.toml):");
+    console.log(codexSnippet.trim());
+    console.log("\nGemini CLI (~/.gemini/settings.json):");
+    console.log(geminiSnippet.trim());
   }
-
-  // Print copy-paste snippets for reference
-  console.log("\nMCP server setup snippets (for reference, project config written above when possible):");
-  console.log("\nCodex (~/.codex/config.toml):");
-  console.log(codexSnippet.trim());
-  console.log("\nGemini CLI (~/.gemini/settings.json):");
-  console.log(geminiSnippet.trim());
 
   // Kilo Code MCP setup: manual path only (kilo.jsonc uses 'mcp' key, not 'mcpServers',
   // and JSONC cannot be safely parsed/modified without a dependency).
@@ -497,7 +568,7 @@ function taskSetup(root, dryRun) {
   console.log(kiloMcpSnippet.trim());
   console.log("Do not overwrite existing settings or other MCP servers.");
 
-  return { agentsMdChanged: changed, mcpChanged };
+  return { agentsMdChanged, mcpChanged };
 }
 
 function getAgent(root) {

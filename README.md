@@ -292,6 +292,9 @@ Tasks live in `.possum-agent-tasks/` (one project, not the shared hub). One JSON
 | `possumagent task list / close / abandon` | List tasks, mark active as done/abandoned |
 | `possumagent task stats` | Token estimates for tool definitions, AGENTS.md block, replies, ledger |
 | `possumagent task setup` | Add AGENTS.md task block and MCP server entry to `.agents/mcp.json` |
+| `possumagent task setup --print-only` | Print setup snippets without writing anything |
+| `possumagent task setup --dry-run` | Preview setup changes without making them |
+| `possumagent mcp` | Start the MCP server on stdin/stdout |
 
 All commands accept `--dry-run`.
 
@@ -304,6 +307,16 @@ If a task JSON file or the `current` pointer becomes corrupted, PossumAgent dete
 - `task list` lists corrupt files as `[CORRUPT - corrupt]` while still showing valid tasks.
 
 PossumAgent never silently deletes, overwrites, or automatically repairs corrupted files. Fix or remove the corrupted file manually, then continue.
+
+### Task completion
+
+When the last step of a task is marked done (`task done` or MCP `task_done`), the task's status is set to `"done"` and the active pointer is cleared. A following `task_plan` / `task new` will then succeed.
+
+If an unfinished task is still active, `task_plan` returns an `isError` result: `"A task is already active (N/M done). Call task_status to continue it, or ask the user to run: possumagent task abandon"`.
+
+### Tool errors
+
+MCP tool failures return `isError` results in JSON-RPC 2.0 responses. CLI commands exit with code 1 and print `Error: <message>`.
 
 ### Token rules
 
@@ -323,9 +336,25 @@ PossumAgent never silently deletes, overwrites, or automatically repairs corrupt
 
 ### Setup
 
-`possumagent task setup` appends a 4-line task block to `AGENTS.md` between `<!-- possumagent:tasks:start -->` and `<!-- possumagent:tasks:end -->` markers (idempotent, never duplicates). It also adds a `possumagent` MCP server entry to `.agents/mcp.json` (command: `npx`, args: `["-y", "possumagent", "mcp"]`), which the existing sync links to `.mcp.json` (Claude Code) and `.cursor/mcp.json` (Cursor).
+### Setup
+
+`possumagent task setup` appends a task ledger block to `AGENTS.md` between `<!-- possumagent:tasks:start -->` and `<!-- possumagent:tasks:end -->` markers (idempotent, never duplicates). It also adds a `possumagent` MCP server entry to project-level agent configuration:
+
+- **`.gemini/settings.json`** — adds `mcpServers.possumagent` entry (merges with existing keys)
+- **`.codex/config.toml`** — appends `[mcp_servers.possumagent]` table (Codex loads project MCP config only for trusted projects)
+- **`.agents/mcp.json`** — adds `possumagent` entry to the hub MCP config shared with Claude Code and Cursor
 
 For agents without MCP integration, run `possumagent task done --note "..."` after each step.
+
+**Flags:** `--print-only` prints snippets without writing anything. `--dry-run` previews changes without making them.
+
+### MCP one-liner for Codex
+
+```
+codex mcp add possumagent -- npx -y possumagent mcp
+```
+
+> The first run of `npx -y possumagent mcp` downloads the package and can exceed an agent's MCP startup timeout. If the server shows as failed, run `npm install -g possumagent` and use command `possumagent` with args `["mcp"]`.
 
 ## MCP server
 

@@ -217,6 +217,9 @@ describe("MCP server", () => {
       const step3Resp = s1.parsed.find(p => p.id === 5);
       assert.ok(step3Resp.result.content[0].text.includes("Step 3"), "codex should start step 3");
 
+      // Save task ID before final task_done clears the current pointer
+      const curBeforeFinal = JSON.parse(readFile(path.join(root, ".possum-agent-tasks", "current")));
+
       // Claude: resume, complete 3, complete 4
       const s2 = await mcpSession([
         rpcRequest(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "claude" } }),
@@ -241,8 +244,8 @@ describe("MCP server", () => {
       assert.ok(finalResp.result.content[0].text.includes("4/4 steps done"), "final status shows complete");
 
       // Verify task file: no duplicate tasks, agent attribution preserved
-      const cur = JSON.parse(readFile(path.join(root, ".possum-agent-tasks", "current")));
-      const task = JSON.parse(readFile(path.join(root, ".possum-agent-tasks", cur.id + ".json")));
+      // Use saved ID since current pointer is cleared when all steps are done
+      const task = JSON.parse(readFile(path.join(root, ".possum-agent-tasks", curBeforeFinal.id + ".json")));
       assert.strictEqual(task.steps.filter(s => s.status === "done").length, 4);
       assert.strictEqual(task.steps[0].agent, "codex");
       assert.strictEqual(task.steps[1].agent, "codex");
