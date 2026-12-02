@@ -87,7 +87,7 @@ describe("MCP server", () => {
     }
   });
 
-  test("tools/list returns 4 tools under 1500 chars", async () => {
+  test("tools/list returns 5 tools under 1500 chars", async () => {
     const root = makeTempDir("possum-mcp-list-");
     const { env, cleanup: cleanupEnv } = buildEnv();
     try {
@@ -100,12 +100,13 @@ describe("MCP server", () => {
       const listResp = res.parsed.find(p => p.id === 2);
       assert.ok(listResp, "should have tools/list response");
       assert.ok(listResp.result, "should have result");
-      assert.strictEqual(listResp.result.tools.length, 4, "should have exactly 4 tools");
+      assert.strictEqual(listResp.result.tools.length, 5, "should have exactly 5 tools");
       const names = listResp.result.tools.map(t => t.name);
       assert.ok(names.includes("task_plan"));
       assert.ok(names.includes("task_next"));
       assert.ok(names.includes("task_done"));
       assert.ok(names.includes("task_status"));
+      assert.ok(names.includes("find_context"));
       for (const t of listResp.result.tools) {
         assert.ok(!t.description.includes("\n"), `description for ${t.name} must be one line`);
       }

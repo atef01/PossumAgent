@@ -1605,13 +1605,19 @@ function taskCmd() {
     const doing = task.steps.find(s => s.status === "doing");
     if (doing) {
       if (!DRY) tasks.incrementUsage(root, task);
-      log(`Resumed from ${doing.agent || "?"}. Check git diff first.\nStep ${doing.n}/${task.steps.length}: ${doing.title}`);
+      let out = `Resumed from ${doing.agent || "?"}. Check git diff first.\nStep ${doing.n}/${task.steps.length}: ${doing.title}`;
+      const ctx = tasks.contextLines(task);
+      if (ctx) out += `\n${ctx}`;
+      log(out);
     } else {
       const step = tasks.nextStep(root, flags.agent, DRY);
       if (!DRY) {
         const cur2 = tasks.getCurrent(root);
         if (cur2.ok) tasks.incrementUsage(root, cur2.task);
-        log(`Step ${step.n}: ${step.title} (agent: ${step.agent || "-"})`);
+        let out = `Step ${step.n}: ${step.title} (agent: ${step.agent || "-"})`;
+        const ctx = tasks.contextLines(cur2.task);
+        if (ctx) out += `\n${ctx}`;
+        log(out);
       }
     }
   } else if (sub === "done") {
@@ -1655,6 +1661,80 @@ function taskCmd() {
   }
 }
 
+const { buildCodeIndex, loadIndex, getKeywords, glossaryAdd, glossaryRemove, glossaryList, resolveGlossary } = require("./index.js");
+const { findContext } = require("./find.js");
+
+function indexCmd() {
+  const c = need();
+  const v = pos[0];
+  if (v === "on" || v === "off") {
+    c.index = v === "on";
+    syncAll(c);
+    log(`Index ${v}.`);
+  } else if (v === "rebuild" || flags.rebuild || flags.stats) {
+    buildCodeIndex(root, { rebuild: v === "rebuild" || !!flags.rebuild, stats: !!flags.stats });
+  } else if (v && !["on", "off", "rebuild"].includes(v)) {
+    throw new Error("usage: possumagent index on|off|rebuild [--stats]");
+  } else {
+    throw new Error("usage: possumagent index on|off|rebuild [--stats]");
+  }
+}
+
+function findCmd() {
+  if (!pos[0]) throw new Error('usage: possumagent find "<query>" [--top=8] [--ranges=3] [--json] [--include-tests]');
+  const query = pos[0];
+  const options = {
+    top: parseInt(flags.top, 10) || 8,
+    ranges: parseInt(flags.ranges, 10) || 3,
+    json: !!flags.json,
+    includeTests: !!flags["include-tests"],
+  };
+  const result = findContext(root, query, options);
+  if (options.json) {
+    log(JSON.stringify(result, null, 2));
+  } else {
+    log(result);
+  }
+}
+
+function keywordsCmd() {
+  const top = parseInt(flags.top, 10) || 40;
+  const keywords = getKeywords(root, top);
+  if (!keywords.length) {
+    log("No keywords found. Run: possumagent index --rebuild");
+    return;
+  }
+  for (const k of keywords) {
+    log(`  ${k.term.padEnd(30)} idf=${k.idf.toFixed(2)}  files=${k.files}`);
+  }
+}
+
+function glossaryCmd() {
+  const sub = pos[0] || "list";
+  if (sub === "add") {
+    if (!pos[1] || pos.length < 3) throw new Error("usage: possumagent glossary add <term> <alias...>");
+    const term = pos[1];
+    const aliases = pos.slice(2);
+    glossaryAdd(root, term, aliases);
+    log(`Added aliases for "${term}": ${aliases.join(", ")}`);
+  } else if (sub === "remove") {
+    if (!pos[1]) throw new Error("usage: possumagent glossary remove <term>");
+    glossaryRemove(root, pos[1]);
+    log(`Removed term "${pos[1]}" and its aliases.`);
+  } else if (sub === "list") {
+    const glossary = glossaryList(root);
+    if (!Object.keys(glossary).length) {
+      log("(empty)");
+      return;
+    }
+    for (const [term, aliases] of Object.entries(glossary)) {
+      log(`  ${term}: ${aliases.join(", ")}`);
+    }
+  } else {
+    throw new Error(`unknown glossary command: ${sub}. Use: add, remove, list`);
+  }
+}
+
 function mcpCmd() {
   const { spawn } = require("child_process");
   const mcpPath = path.resolve(__dirname, "mcp.js");
@@ -1675,8 +1755,13 @@ function help() {
   ${c.cyan}watch${c.reset}                   re-sync automatically when files change
   ${c.cyan}doctor${c.reset} [--fix]          find broken links, bad skills and oversized files
   ${c.cyan}stats${c.reset} [--top=N]         estimate token cost of AGENTS.md, skills and docs
-  ${c.cyan}index${c.reset} on|off            skill and doc index inside AGENTS.md (on by default)
+  ${c.cyan}index${c.reset} on|off|rebuild [--stats]  skill/doc index in AGENTS.md (on/off) or code index (rebuild/stats)
   ${c.cyan}uninstall${c.reset} [--restore]   remove links, keep shared files
+
+${c.bold}Code search${c.reset}
+  ${c.cyan}find${c.reset} "<query>" [--top=8] [--ranges=3] [--json] [--include-tests]  find relevant files for a task
+  ${c.cyan}keywords${c.reset} [--top=40]     show project-specific vocabulary (high IDF terms)
+  ${c.cyan}glossary${c.reset} add|remove|list  manage term aliases for find
 
 ${c.bold}Content${c.reset}
   ${c.cyan}new-skill${c.reset} <name> [--global]    ${c.cyan}list-skills${c.reset} [--available]
@@ -1716,7 +1801,7 @@ Agents: ${Object.keys(BUILTIN).join(", ")}`);
 
 const COMMANDS = {
   init, sync, stats, index: indexCmd, enable, disable, "add-agent": addAgent, add, update, install, remove,
-  "new-skill": newSkill, "list-skills": listSkills, list, migrate, import: importCmd, doctor, publish, uninstall, watch, help, pack: packCmd, validate, task: taskCmd, mcp: mcpCmd,
+  "new-skill": newSkill, "list-skills": listSkills, list, migrate, import: importCmd, doctor, publish, uninstall, watch, help, pack: packCmd, validate, task: taskCmd, mcp: mcpCmd, find: findCmd, keywords: keywordsCmd, glossary: glossaryCmd,
 };
 (async () => {
   try { await (COMMANDS[cmd] || help)(); }

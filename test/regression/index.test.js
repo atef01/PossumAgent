@@ -66,7 +66,7 @@ describe("index command", () => {
 
       const res = await runCli(["index"], { cwd: root, env });
       assert.strictEqual(res.code, 1, `index without arg should exit 1`);
-      assert.ok(res.stderr.includes("usage: possum-agent index on|off"), `should report usage error: ${res.stderr}`);
+      assert.ok(res.stderr.includes("usage: possumagent index on|off|rebuild [--stats]"), `should report usage error: ${res.stderr}`);
     } finally {
       cleanup(root); cleanupEnv();
     }
@@ -80,7 +80,35 @@ describe("index command", () => {
 
       const res = await runCli(["index", "invalid"], { cwd: root, env });
       assert.strictEqual(res.code, 1, `index invalid should exit 1`);
-      assert.ok(res.stderr.includes("usage: possum-agent index on|off"), `should report usage error: ${res.stderr}`);
+      assert.ok(res.stderr.includes("usage: possumagent index on|off|rebuild [--stats]"), `should report usage error: ${res.stderr}`);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("index rebuild positional command runs successfully", async () => {
+    const root = makeTempDir("possum-index-rebuild-pos-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+
+      const res = await runCli(["index", "rebuild", "--stats"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `index rebuild positional failed: ${res.stderr}`);
+      assert.ok(res.stdout.includes("Files indexed:"), `should index files: ${res.stdout}`);
+    } finally {
+      cleanup(root); cleanupEnv();
+    }
+  });
+
+  test("index --rebuild --stats flag form runs successfully", async () => {
+    const root = makeTempDir("possum-index-rebuild-flag-");
+    const { env, cleanup: cleanupEnv } = buildEnv();
+    try {
+      await initProject(root, env);
+
+      const res = await runCli(["index", "--rebuild", "--stats"], { cwd: root, env });
+      assert.strictEqual(res.code, 0, `index --rebuild --stats failed: ${res.stderr}`);
+      assert.ok(res.stdout.includes("Files indexed:"), `should index files: ${res.stdout}`);
     } finally {
       cleanup(root); cleanupEnv();
     }

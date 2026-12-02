@@ -184,9 +184,19 @@ Run `possumagent` with no arguments for help. Every command accepts `--dry-run` 
 |---------|--------------|
 | `possumagent doctor [--fix]` | Find broken links, invalid skills, and oversized files |
 | `possumagent stats [--top=N]` | Estimate the token cost of `AGENTS.md`, skills, and docs |
-| `possumagent index on\|off` | Skill and doc index inside `AGENTS.md` (on by default) |
+| `possumagent index on\|off\|rebuild [--stats]` | Skill/doc index in `AGENTS.md` (on/off) or code index (rebuild/stats) |
 | `possumagent uninstall [--restore]` | Remove links, keep shared files, optionally restore originals |
 | `possumagent list` | Show agents, settings, and packs |
+
+### Code search
+
+| Command | What it does |
+|---------|--------------|
+| `possumagent find "<query>" [--top=8] [--ranges=3] [--json] [--include-tests]` | Find files relevant to a task; returns paths, line ranges, symbol labels |
+| `possumagent keywords [--top=40]` | Show project-specific vocabulary (high-IDF terms in paths/symbols) |
+| `possumagent glossary add <term> <alias...>` | Add aliases so `cart` also finds `basket` files |
+| `possumagent glossary list` | List all term aliases |
+| `possumagent glossary remove <term>` | Remove a term and its aliases |
 
 ### Task ledger
 
@@ -271,6 +281,58 @@ The published npm package contains `bin/`, `templates/`, `assets/`, `package.jso
 
 Writing habits that help: keep `AGENTS.md` to rules and pointers, write skills as short bullet steps, split big skills, put long reference text in `docs/`, and start a fresh agent session for each new task.
 
+## Find the right files first (saves tokens)
+
+PossumAgent includes a local, zero-dependency code search that builds a compact index of your project and returns only the files and line ranges you actually need to read.
+
+### Before/after
+
+**Before:** Agent reads entire files (thousands of lines) to understand the codebase.
+
+**After:**
+```bash
+possumagent find "add variants to product catalog and inventory"
+```
+```
+1. apps/backend/catalog/models.py  L45-85 Product; L120-150 Variant  [product, variant, inventory]
+2. apps/backend/inventory/services.py  L30-60 allocate  [product, variant, inventory]
+
+Terms used: product, variant, inventory
+Reads ~180 lines instead of ~2,400 in these files.
+```
+
+### Commands
+
+| Command | What it does |
+|---------|--------------|
+| `possumagent index [--rebuild] [--stats]` | Build or refresh the project index; `--stats` shows file/symbol counts |
+| `possumagent find "<query>" [--top=8] [--ranges=3] [--json] [--include-tests]` | Find files relevant to a task; returns paths, line ranges, and symbol labels |
+| `possumagent keywords [--top=40]` | Show the project's domain glossary (high-IDF terms seen in paths/symbols) |
+| `possumagent glossary add <term> <alias...>` | Add aliases so `cart` also finds `basket` files |
+| `possumagent glossary list` | List all aliases |
+| `possumagent glossary remove <term>` | Remove a term and its aliases |
+
+### How scoring works (5 lines)
+
+1. Tokenize query, drop stopwords, stem; keep terms found in project vocabulary.
+2. Score files by: path match (3×), symbol match (2×), text match (1×) × IDF weight.
+3. Boost 1.5× per additional distinct specific term matched; require ≥1 specific term.
+4. Down-weight tests/mocks/fixtures/dist 0.3× unless `--include-tests` or query mentions tests.
+5. Small boost for files sharing a directory with other top results.
+
+### Limitations
+
+- Matches words, not meaning — regex-based symbol extraction is approximate.
+- No semantic understanding; relies on term overlap.
+- Binary files, lockfiles, minified files, `.env*`, secrets, and files >500 KB are never indexed.
+- If a keyword is missing, add an alias: `possumagent glossary add cart basket`.
+
+### Setup instructions (added to AGENTS.md by `task setup`)
+
+> Before searching the codebase, run `possumagent find "<task>"` (or call `find_context`) and read only the listed line ranges.
+>
+> If a keyword is missing, add an alias: `possumagent glossary add <term> <alias>`.
+
 ## Task ledger and handoff
 
 PossumAgent includes a per-project task ledger that lets an agent save its work as small steps, mark each step done, and hand off to another agent mid-task. If an agent hits its usage limit, any other agent can read the ledger and continue exactly where it stopped.
@@ -348,6 +410,12 @@ For agents without MCP integration, run `possumagent task done --note "..."` aft
 
 **Flags:** `--print-only` prints snippets without writing anything. `--dry-run` previews changes without making them.
 
+The managed `AGENTS.md` block also includes:
+
+> Before searching the codebase, run `possumagent find "<task>"` (or call `find_context`) and read only the listed line ranges.
+>
+> If a keyword is missing, add an alias: `possumagent glossary add <term> <alias>`.
+
 ### MCP one-liner for Codex
 
 ```
@@ -358,7 +426,7 @@ codex mcp add possumagent -- npx -y possumagent mcp
 
 ## MCP server
 
-`possumagent mcp` starts a stdio JSON-RPC 2.0 server with four tools:
+`possumagent mcp` starts a stdio JSON-RPC 2.0 server with five tools:
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
@@ -366,6 +434,7 @@ codex mcp add possumagent -- npx -y possumagent mcp
 | `task_next()` | Return or start the current step ("Resumed from <agent>" if another agent stopped mid-step) | none |
 | `task_done(note?)` | Finish current step, save agent/time/note/git snapshot, return next step (notes max 200 chars) | `note` (string, optional) |
 | `task_status()` | Compact status (goal, done count, last 2 notes, current step, remaining titles max 5, changed files max 8) | none |
+| `find_context(query)` | Find relevant files for a task; returns top files with line ranges and symbols | `query` (string) |
 
 The calling agent is identified from the MCP client's `clientInfo.name`. Tool descriptions are one line each; the total `tools/list` payload is under 1,500 characters. Replies are short plain text, never large JSON. Every call increments `usage.calls` and `usage.replyChars` in the task file.
 

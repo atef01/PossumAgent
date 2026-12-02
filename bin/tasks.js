@@ -11,6 +11,8 @@ const MAX_STEPS = 8;
 const MAX_TITLE = 80;
 const MAX_NOTE = 200;
 
+const { findForTaskLedger } = require("./find.js");
+
 // ---------- shared MCP tool definitions (single source of truth) ----------
 const tools = [
   {
@@ -42,6 +44,15 @@ const tools = [
     name: "task_status",
     description: "Compact status: goal, done count, last 2 notes, current step, remaining titles (max 5), changed files (max 8).",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "find_context",
+    description: "Find relevant files for a task. Returns top files with line ranges and symbols.",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" } },
+      required: ["query"],
+    },
   },
 ];
 
@@ -157,10 +168,12 @@ function newTask(root, goal, stepsArg, dryRun) {
   for (const t of steps) if (t.length > MAX_TITLE) throw new Error("Step titles must be 80 characters or less.");
 
   const now = new Date().toISOString();
+  const context = findForTaskLedger(root, goal);
   const task = {
     id, goal: redact(goal), status: "active", createdAt: now, updatedAt: now,
     steps: steps.map((t, i) => ({ n: i + 1, title: redact(t), status: "todo", agent: null, startedAt: null, doneAt: null, note: null, git: null })),
     usage: { calls: 0, replyChars: 0 },
+    context: context ? context.split("; ").slice(0, 6) : [],
   };
   if (!dryRun) {
     writeJsonAtomic(taskPath(root, id), task);
@@ -266,6 +279,9 @@ function taskStatus(root) {
   if (lastNotes.length) out += `Last notes: ${lastNotes.join("; ")}\n`;
   if (todo.length) out += `Remaining: ${todo.slice(0, 5).join(", ")}\n`;
   if (changed.length) out += `Changed files: ${changed.join(", ")}\n`;
+  if (task.context && task.context.length) {
+    out += task.context.slice(0, 5).map(c => `Start here: ${c}`).join("\n") + "\n";
+  }
   return out.trim();
 }
 
@@ -337,6 +353,9 @@ function taskResume(root, to) {
   if (todo.length) {
     out += `Remaining steps:\n`;
     for (const t of todo.slice(0, 5)) out += `  ${t}\n`;
+  }
+  if (task.context && task.context.length) {
+    out += task.context.slice(0, 5).map(c => `Start here: ${c}`).join("\n") + "\n";
   }
   out += `Run: possumagent task status (or MCP task_status) to see the full state.\n`;
   return out.trim();
@@ -418,7 +437,7 @@ function taskSetup(root, dryRun, printOnly) {
   const start = "<!-- possumagent:tasks:start -->";
   const end = "<!-- possumagent:tasks:end -->";
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const block = `${start}\nIf a task is active, call task_status first and continue from the current step. For long tasks call task_plan (max 8 steps). After each step call task_done with a note of at most 30 words. If there is no MCP, run: possumagent task done --note "...".${end}\n`;
+  const block = `${start}\nIf a task is active, call task_status first and continue from the current step. For long tasks call task_plan (max 8 steps). After each step call task_done with a note of at most 30 words. Before searching the codebase, run \`possumagent find "<task>"\` (or call \`find_context\`) and read only the listed line ranges. If a keyword is missing, add an alias: \`possumagent glossary add <term> <alias>\`. If there is no MCP, run: possumagent task done --note "...".${end}\n`;
 
   // Backup helper: copy existing file to .possum-agent-backup/<timestamp>/<rel path>
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -571,6 +590,11 @@ function taskSetup(root, dryRun, printOnly) {
   return { agentsMdChanged, mcpChanged };
 }
 
+function contextLines(task) {
+  if (!task || !task.context || !task.context.length) return "";
+  return task.context.slice(0, 5).map(c => `Start here: ${c}`).join("\n");
+}
+
 function getAgent(root) {
   // Try to read the calling agent from a well-known env or fallback
   return process.env.POSSUM_AGENT_NAME || null;
@@ -580,6 +604,6 @@ module.exports = {
   redact, writeJsonAtomic, readJsonResult, gitSnapshot, tasksDir, currentPath, taskPath,
   ensureDir, getCurrent, newTask, nextStep, doneStep, taskStatus, taskReport,
   taskResume, taskList, taskClose, taskAbandon, taskStats, taskSetup, getAgent,
-  incrementUsage, tools, toolsListPayload,
+  incrementUsage, tools, toolsListPayload, contextLines,
   MAX_STEPS, MAX_TITLE, MAX_NOTE, TASKS_DIR, CURRENT_FILE,
 };

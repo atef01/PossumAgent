@@ -7,7 +7,8 @@ const readline = require("readline");
 const tasks = require("./tasks.js");
 
 const PKG = require("../package.json");
-const { tools } = require("./tasks.js");
+const { tools, incrementUsage } = require("./tasks.js");
+const { findContext } = require("./find.js");
 const MAX_STEPS = 8;
 const MAX_TITLE = 80;
 const MAX_NOTE = 200;
@@ -76,12 +77,16 @@ function handleTaskNext() {
   const t = cur.task;
   if (t.status !== "active") throw new Error("No active task. Call task_plan first.");
   const doing = t.steps.find(s => s.status === "doing");
+  let result;
   if (doing) {
-    return `Resumed from ${doing.agent || "?"}. Check git diff first.\nStep ${doing.n}/${t.steps.length}: ${doing.title}`;
+    result = `Resumed from ${doing.agent || "?"}. Check git diff first.\nStep ${doing.n}/${t.steps.length}: ${doing.title}`;
+  } else {
+    const step = tasks.nextStep(projectRoot, clientAgent, false);
+    const agent = step.agent || clientAgent || "unknown";
+    result = `Step ${step.n}/${t.steps.length}: ${step.title} (agent: ${agent})`;
   }
-  const step = tasks.nextStep(projectRoot, clientAgent, false);
-  const agent = step.agent || clientAgent || "unknown";
-  return `Step ${step.n}/${t.steps.length}: ${step.title} (agent: ${agent})`;
+  const ctx = tasks.contextLines(t);
+  return ctx ? `${result}\n${ctx}` : result;
 }
 
 function handleTaskDone(args) {
@@ -105,6 +110,11 @@ function handleTaskDone(args) {
 
 function handleTaskStatus() {
   return tasks.taskStatus(projectRoot);
+}
+
+function handleFindContext(args) {
+  if (!args || typeof args.query !== "string") throw new Error("query is required for find_context");
+  return findContext(projectRoot, args.query, { top: 8, ranges: 3, json: false });
 }
 
 // ---------- method dispatch ----------
@@ -150,6 +160,7 @@ async function handleMessage(line) {
       else if (name === "task_next") result = handleTaskNext();
       else if (name === "task_done") result = handleTaskDone(args);
       else if (name === "task_status") result = handleTaskStatus();
+      else if (name === "find_context") result = handleFindContext(args);
       else {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `Unknown tool: ${name}` } });
         return;
