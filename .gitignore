@@ -1,0 +1,10 @@
+# >>> possum-agent (generated)
+.possum-agent-backup/
+.possum-agent-tasks/
+.possum-agent-index.json
+.possum-agent.json
+.agents/
+.claude/
+AGENTS.md
+CLAUDE.md
+# <<< possum-agent
